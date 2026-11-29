@@ -5,7 +5,7 @@
   // Name used up to Alpha 0.5.1; still registered so existing dashboards keep working.
   const LEGACY_TAG = "svitla-ryska-card";
   const EDITOR_TAG = "grafik-tehnik-editor";
-  const VERSION = "Alpha 0.8.2";
+  const VERSION = "Alpha 0.8.3";
   const SLOTS_PER_DAY = 48;
   const MINUTES_PER_SLOT = 30;
   const MINUTES_PER_DAY = SLOTS_PER_DAY * MINUTES_PER_SLOT;
@@ -24,7 +24,7 @@
     show_legend: true,
     auto_locations: true,
   };
-  const VIEW_DEFAULTS = { shape: "band", palette: "olive", theme: "auto", planned_shade: "dark", support: "show", tomorrow: "auto", place: "", frame: "on" };
+  const VIEW_DEFAULTS = { shape: "band", palette: "olive", theme: "auto", planned_shade: "dark", support: "show", tomorrow: "auto", place: "", frame: "on", compact: "off" };
   const VIEW_OPTIONS = {
     shape: ["band", "pills", "cubes"],
     palette: ["olive", "graphite"],
@@ -33,6 +33,7 @@
     support: ["show", "hide"],
     tomorrow: ["show", "hide", "auto"],
     frame: ["on", "off"],
+    compact: ["off", "on"],
   };
 
   const SLOT_SHORT = { live: "Світло є", possible: "Можливе", planned: "Планове", missing: "Немає даних" };
@@ -156,6 +157,8 @@
     eyeOff: "M11.83 9 15 12.16V12a3 3 0 0 0-3-3zm-4.3.8 1.55 1.55c-.05.21-.08.42-.08.65a3 3 0 0 0 3 3c.22 0 .44-.03.65-.08l1.55 1.55c-.67.33-1.41.53-2.2.53a5 5 0 0 1-5-5c0-.79.2-1.53.53-2.2M2 4.27l2.28 2.28.45.45C3.08 8.3 1.78 10 1 12c1.73 4.39 6 7.5 11 7.5 1.55 0 3.03-.3 4.38-.84l.43.42L19.73 22 21 20.73 3.27 3M12 7a5 5 0 0 1 5 5c0 .64-.13 1.26-.36 1.82l2.93 2.93c1.5-1.25 2.7-2.89 3.43-4.75-1.73-4.39-6-7.5-11-7.5-1.4 0-2.74.25-4 .7l2.17 2.15C10.74 7.13 11.35 7 12 7",
     auto: "M7.5 5.6 5 7l1.4-2.5L5 2l2.5 1.4L10 2 8.6 4.5 10 7zm12 9.8L22 14l-1.4 2.5L22 19l-2.5-1.4L17 19l1.4-2.5L17 14zM22 2l-1.4 2.5L22 7l-2.5-1.4L17 7l1.4-2.5L17 2l2.5 1.4zm-8.66 10.78 2.44-2.44-2.12-2.12-2.44 2.44zm1.03-5.49 2.34 2.34c.39.37.39 1.02 0 1.41L5.04 22.71c-.39.39-1.04.39-1.41 0l-2.34-2.34c-.39-.37-.39-1.02 0-1.41L12.96 7.29c.39-.39 1.04-.39 1.41 0",
     chevron: "M7.41 8.58 12 13.17l4.59-4.59L18 10l-6 6-6-6z",
+    fold: "M16.59 5.41 15.17 4 12 7.17 8.83 4 7.41 5.41 12 10zM7.41 18.59 8.83 20 12 16.83 15.17 20l1.42-1.41L12 14z",
+    unfold: "M12 18.17 8.83 15l-1.41 1.41L12 21l4.59-4.59L15.17 15zm0-12.34L15.17 9l1.41-1.41L12 3 7.41 7.59 8.83 9z",
     youtube: "M10 15l5.19-3L10 9zm11.56-7.83c.13.47.22 1.1.28 1.9.07.8.1 1.49.1 2.09L22 12c0 2.19-.16 3.8-.44 4.83-.25.9-.83 1.48-1.73 1.73-.47.13-1.33.22-2.65.28-1.3.07-2.49.1-3.59.1L12 19c-4.19 0-6.8-.16-7.83-.44-.9-.25-1.48-.83-1.73-1.73-.13-.47-.22-1.1-.28-1.9-.07-.8-.1-1.49-.1-2.09L2 12c0-2.19.16-3.8.44-4.83.25-.9.83-1.48 1.73-1.73.47-.13 1.33-.22 2.65-.28 1.3-.07 2.49-.1 3.59-.1L12 5c4.19 0 6.8.16 7.83.44.9.25 1.48.83 1.73 1.73",
   };
   const icon = (name, cls = "") =>
@@ -943,6 +946,19 @@
     .mi.on > .icon:first-child { color:var(--fcink); }
     .timeline { position:relative; margin-top:8px; }
     .day.today .timeline { margin-top:30px; }
+    ha-card.compact .screen { padding:10px 12px 9px; }
+    .compact-head { gap:4px; }
+    .compact-head .place-anchor { flex:0 1 auto; }
+    .compact-head .place-btn .pbig, .cname .pbig { font-size:16px; }
+    .cname { display:flex; align-items:center; gap:7px; min-width:0; color:var(--ink); white-space:nowrap; }
+    .cname .pbig { min-width:0; overflow:hidden; text-overflow:ellipsis; font-weight:500; }
+    .hsp { flex:1; align-self:stretch; min-width:8px; }
+    ha-card.compact .day.today .timeline { margin-top:31px; }
+    ha-card.compact .bar { height:18px; }
+    ha-card.compact .bar { cursor:default; }
+    ha-card.compact .now { height:28px; }
+    ha-card.compact .labels { margin-top:3px; }
+    ha-card.compact .day.today .timeline.ctmr { margin-top:6px; }
     .bar { position:relative; height:22px; cursor:pointer; outline:none; }
     .bar.band { border-radius:6px; overflow:hidden; box-shadow:0 0 0 1px var(--ring); }
     .bar.cubes { container-type:inline-size; }
@@ -1549,12 +1565,12 @@
       </div>`;
     }
 
-    _switcherMarkup(places) {
+    _switcherMarkup(places, compact = false) {
       const open = this._menu === "place";
       const { name, queue } = this._placeLabel(this._active);
       return `<span class="tanchor place-anchor"><button type="button" class="place-btn${open ? " open" : ""}" data-action="place" aria-haspopup="menu" aria-expanded="${open}" aria-label="Населений пункт: ${escapeHtml(name)}. Змінити">` +
         `${bulb(this._placeNow(this._active))}<span class="pbig">${escapeHtml(name)}</span>` +
-        `${queue ? `<span class="psmall">черга ${escapeHtml(queue)}</span>` : ""}${icon("chevron", "chev")}</button>` +
+        `${queue && !compact ? `<span class="psmall">черга ${escapeHtml(queue)}</span>` : ""}${icon("chevron", "chev")}</button>` +
         `${open ? this._placeMenuMarkup(places) : ""}</span>`;
     }
 
@@ -1610,6 +1626,11 @@
       const location = this._demo ? "приклад" :
         [this._active?.name || config.location, this._queue && `черга ${this._queue}`].filter(Boolean).join(" · ");
       const nowLeft = pct(this._clock.minutes / 60);
+      const compact = this._view.compact === "on";
+      if (compact && this._selection) {
+        clearTimeout(this._selectionTimer);
+        this._selection = null;
+      }
 
       const tomorrowOn = config.show_tomorrow !== false;
       const tomorrowMode = this._view.tomorrow;
@@ -1637,16 +1658,34 @@
         <span class="dfill${zone(true)}">${tomorrowShown ? this._dayNote("tomorrow") : ""}</span></div>
         ${tomorrowShown ? `<div class="timeline">${this._barMarkup("tomorrow", this._tomorrowData, false)}${this._labelsMarkup(this._tomorrowData)}</div>` : ""}</section>`;
 
-      this.shadowRoot.innerHTML = `<style>${STYLES}${Credits.css}</style>
-        <ha-card class="${this._frameOn() ? "framed" : "flat"}" style="${this._cssVars()}"><div class="screen">
-          <header>
+      const foldButton = `<button type="button" class="ib fold" data-view="compact" data-value="${compact ? "off" : "on"}" aria-label="${compact ? "Розгорнути картку" : "Згорнути картку"}">${icon(compact ? "unfold" : "fold")}</button>`;
+      const buttons = `${foldButton}
+            ${showSupport ? `<button type="button" class="ib heart${this._menu === "support" ? " open" : ""}" data-action="support" aria-label="Підтримати автора" aria-expanded="${this._menu === "support"}">${icon("heart")}</button>` : ""}
+            <button type="button" class="ib${this._menu === "settings" ? " open" : ""}" data-action="settings" aria-label="Налаштування картки" aria-expanded="${this._menu === "settings"}">${icon("cog")}</button>`;
+      let body;
+      if (compact) {
+        const name = this._demo ? "приклад" : (this._active?.name || config.location || config.title);
+        const head = multi ? this._switcherMarkup(places, true)
+          : `<span class="cname">${this._demo ? "" : bulb(this._placeNow(this._active))}<span class="pbig">${escapeHtml(name)}</span></span>`;
+        const tomorrowBar = tomorrowOn && this._tomorrowData?.published && !this._tomorrowData?.probableOnly
+          ? `<div class="timeline ctmr">${this._barMarkup("tomorrow", this._tomorrowData, false)}</div>` : "";
+        body = `<header class="compact-head">${head}<span class="hsp cr-zone" data-cr="zone"></span>${buttons}</header>
+          <section class="day today"><div class="timeline">
+            ${this._barMarkup("today", this._todayData, true)}
+            <div class="now" style="left:${nowLeft}"></div><time class="clock" style="left:clamp(22px, ${nowLeft}, calc(100% - 22px))">${this._clock.text}</time>
+            ${this._labelsMarkup(this._todayData)}</div>${tomorrowBar}</section>`;
+      } else {
+        body = `<header>
             ${multi ? this._switcherMarkup(places) : `<h2>${escapeHtml(config.title)}</h2>
             ${location ? `<span class="location">${escapeHtml(location)}</span>` : ""}`}
-            ${showSupport ? `<button type="button" class="ib heart${this._menu === "support" ? " open" : ""}" data-action="support" aria-label="Підтримати автора" aria-expanded="${this._menu === "support"}">${icon("heart")}</button>` : ""}
-            <button type="button" class="ib${this._menu === "settings" ? " open" : ""}" data-action="settings" aria-label="Налаштування картки" aria-expanded="${this._menu === "settings"}">${icon("cog")}</button>
+            ${buttons}
           </header>
           ${todayMarkup}
-          ${tomorrowMarkup}
+          ${tomorrowMarkup}`;
+      }
+      this.shadowRoot.innerHTML = `<style>${STYLES}${Credits.css}</style>
+        <ha-card class="${this._frameOn() ? "framed" : "flat"}${compact ? " compact" : ""}" style="${this._cssVars()}"><div class="screen">
+          ${body}
           ${this._menu === "settings" ? this._settingsMarkup() : ""}
           ${this._menu === "support" ? this._supportMarkup() : ""}
           ${Credits.markup(this, VERSION)}
@@ -1695,7 +1734,8 @@
 
       if (viewButton) {
         this._view = { ...this._view, [viewButton.dataset.view]: viewButton.dataset.value };
-        if (viewButton.dataset.view === "tomorrow") this._menu = null;
+        if (viewButton.dataset.view === "tomorrow" || viewButton.dataset.view === "compact") this._menu = null;
+        if (viewButton.dataset.view === "compact") this._clearSelection(false);
         if (viewButton.dataset.view === "frame") writeFrame(viewButton.dataset.value);
         this._saveView();
         this._render();
@@ -1751,6 +1791,7 @@
     }
 
     _selectAt(dayKey, clientX, rect) {
+      if (this._view.compact === "on") return;
       const day = dayKey === "today" ? this._todayData : this._tomorrowData;
       let next;
       if (!day.published) {
