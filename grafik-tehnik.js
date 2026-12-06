@@ -5,7 +5,7 @@
   // Name used up to Alpha 0.5.1; still registered so existing dashboards keep working.
   const LEGACY_TAG = "svitla-ryska-card";
   const EDITOR_TAG = "grafik-tehnik-editor";
-  const VERSION = "Alpha 0.8.3";
+  const VERSION = "Alpha 0.8.4";
   const SLOTS_PER_DAY = 48;
   const MINUTES_PER_SLOT = 30;
   const MINUTES_PER_DAY = SLOTS_PER_DAY * MINUTES_PER_SLOT;
@@ -20,8 +20,6 @@
     title: "Графік відключень",
     location: "Миколаїв",
     show_tomorrow: true,
-    show_next: true,
-    show_legend: true,
     auto_locations: true,
   };
   const VIEW_DEFAULTS = { shape: "band", palette: "olive", theme: "auto", planned_shade: "dark", support: "show", tomorrow: "auto", place: "", frame: "on", compact: "off" };
@@ -95,6 +93,51 @@
   };
 
   // «Рамка» is shared with «Deye · LCD ТЕХНіКА»: one browser key plus a window event.
+  // «Згорнуто / розгорнуто» belongs to this device only (phone vs wall tablet).
+  const COMPACT_KEY = "grafik-tehnik:compact";
+  function readCompact() {
+    try {
+      const value = localStorage.getItem(COMPACT_KEY);
+      return value === "on" || value === "off" ? value : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  function writeCompact(value) {
+    try {
+      localStorage.setItem(COMPACT_KEY, value);
+    } catch (error) {
+      // Storage can be unavailable in private browsing.
+    }
+  }
+
+  // Optional «is there power right now» sensor: true / false / null (unknown).
+  function powerState(hass, id) {
+    const st = id ? hass?.states?.[id] : null;
+    if (!st) return null;
+    const value = String(st.state ?? "").toLowerCase();
+    if (["on", "true", "connected", "online", "yes", "1"].includes(value)) return true;
+    if (["off", "false", "disconnected", "offline", "no", "0"].includes(value)) return false;
+    const number = Number(value);
+    if (value !== "" && Number.isFinite(number)) {
+      return st.attributes?.unit_of_measurement === "V" ? number >= 100 : number > 0;
+    }
+    return null;
+  }
+
+  // When the schedule was last updated, as a Date (or null).
+  function updatedAt(hass, place) {
+    const states = hass?.states ?? {};
+    const candidates = [states[place.updated]?.state, states[place.today]?.attributes?.updated,
+      states[place.event]?.state, states[place.today]?.last_changed];
+    for (const value of candidates) {
+      if (!value || !/\d{4}-\d{2}-\d{2}/.test(String(value))) continue;
+      const date = new Date(value);
+      if (!Number.isNaN(date.getTime())) return date;
+    }
+    return null;
+  }
+
   const FRAME_KEY = "tehnika-cards:frame";
   const FRAME_EVENT = "tehnika-cards-frame";
   function readFrame() {
@@ -407,11 +450,12 @@
 
   function dtekDay(status, cache, date, emergency) {
     if (!cache) return missingDay("Завантаження графіка…");
+    if (cache.error) return missingDay("Не вдалося завантажити графік");
     const slots = Array(SLOTS_PER_DAY).fill("live");
     let planned = paintEvents(slots, cache.planned, date, "planned");
     if (!planned && emergency) planned = paintEvents(slots, cache.lastKnown, date, "planned");
     const possible = paintEvents(slots, cache.probable, date, "possible", "live");
-    const known = ["current", "partial", "forecast", "empty"].includes(status);
+    const known = ["current", "partial", "forecast"].includes(status);
     if (!planned && !possible && !known) {
       const day = missingDay(["missing", "unpublished"].includes(status) ? "Графік ще не опубліковано" : "Немає даних");
       return emergency ? { ...day, note: "Аварійні відключення · графіка немає", emergency: true } : day;
@@ -463,6 +507,7 @@
 
   function yasnoDay(status, cache, date) {
     if (!cache) return missingDay("Завантаження графіка…");
+    if (cache.error) return missingDay("Не вдалося завантажити графік");
     const slots = Array(SLOTS_PER_DAY).fill("live");
     const planned = paintEvents(slots, cache.planned, date, "planned");
     if (status === "no_outages") return { slots: Array(SLOTS_PER_DAY).fill("live"), note: "", published: true };
@@ -854,25 +899,11 @@
     .ib:focus-visible, .seg button:focus-visible, .bar:focus-visible, a:focus-visible { outline:2px solid var(--fcink); outline-offset:2px; }
     .ib.heart { color:var(--fcink); }
     .ib.small { width:24px; height:24px; }
+    .ib, .eyeb, .dname { position:relative; }
+    .ib::after, .eyeb::after { content:""; position:absolute; inset:-7px -2px; }
+    .dname::after { content:""; position:absolute; inset:-10px -6px; }
     .ib.small .icon { width:15px; height:15px; }
 
-    .fc {
-      display:flex; align-items:center; gap:10px; height:36px; margin-top:12px; padding:0 10px;
-      background:var(--fc); border-radius:8px; color:var(--quiet); font-size:12px; white-space:nowrap; overflow:hidden;
-    }
-    .fc strong { color:var(--fcink); font-size:16px; font-weight:500; }
-    .fc .end { margin-left:auto; overflow:hidden; text-overflow:ellipsis; }
-    .fc.selected { box-shadow:inset 0 0 0 1px var(--edge); cursor:pointer; }
-    .fc.selected .name { color:var(--ink); }
-    .fc.selected strong { font-size:14px; }
-    .fc .chip { flex:none; width:12px; height:12px; border-radius:3px; outline:1px solid var(--edge); }
-    .fc .text { overflow:hidden; text-overflow:ellipsis; }
-    .fc.em { background:var(--emSoft); box-shadow:inset 0 0 0 1px var(--emLine); color:var(--ink); }
-    .fc.em .icon { flex:none; width:18px; height:18px; fill:var(--em); }
-    .fc.em .gav { flex:none; color:var(--em); font-size:14px; font-weight:500; margin-inline-start:-4px; }
-    .fc.em .text { margin-inline-start:-6px; color:var(--quiet); }
-    .fc.em strong { color:var(--em); }
-    .fc.em .end { color:var(--quiet); }
     .dfill { flex:1; min-width:0; display:flex; justify-content:flex-end; align-self:stretch; align-items:center; }
     .dnote { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--quiet); font-size:13px; font-weight:500; }
     .dnote.sel { color:var(--fcink); }
@@ -894,13 +925,6 @@
       box-shadow:0 0 0 1.2px var(--gr); color:var(--gr); font-size:8px; font-weight:700; line-height:11px; text-align:center; }
     .day.tomorrow .pop.tmr { top:calc(100% + 8px); bottom:auto; left:-6px; right:auto; }
     .day.tomorrow .pop.tmr::before { top:-6px; bottom:auto; left:14px; right:auto; transform:rotate(45deg); }
-    .tchip { display:inline-flex; align-items:center; gap:4px; flex:none; height:26px; padding:0 8px; border:1px solid var(--edge);
-      border-radius:13px; background:var(--fc); color:var(--quiet); font:inherit; font-size:12px; line-height:1; cursor:pointer; white-space:nowrap; }
-    .tchip:hover, .tchip.open { color:var(--ink); border-color:var(--ring); }
-    .tchip:focus-visible { outline:2px solid var(--fcink); outline-offset:2px; }
-    .tchip .icon { width:14px; height:14px; }
-    .tchip .icon.chev { margin-inline-start:-2px; }
-    .tchip b { color:var(--fcink); font-weight:500; }
     .tanchor { position:relative; display:inline-flex; flex:none; }
     .place-anchor { flex:1; min-width:0; }
     .place-btn { display:flex; align-items:center; gap:7px; flex:1; min-width:0; max-width:100%; padding:2px 6px 2px 0; border:0; border-radius:8px;
@@ -939,7 +963,7 @@
     .mi:focus-visible { outline:2px solid var(--fcink); outline-offset:-2px; }
     .mi > .icon { flex:none; width:17px; height:17px; color:var(--quiet); }
     .pop.tmr .mi > span { display:block; flex:1; min-width:0; }
-    .pop.tmr .tanchor, .legend .tanchor { gap:0; }
+    .pop.tmr .tanchor { gap:0; }
     .mi small { display:block; margin-top:1px; color:var(--quiet); font-size:11px; }
     .mi .ck { margin-inline-start:auto; color:var(--fcink); visibility:hidden; }
     .mi.on .ck { visibility:visible; }
@@ -992,12 +1016,6 @@
       border:1.5px solid var(--gr); background:var(--sf); box-shadow:0 0 3px var(--grGlow);
       color:var(--gr); font-size:12px; font-weight:600; line-height:17px; z-index:2; pointer-events:none; white-space:nowrap; }
 
-    .legend { display:flex; align-items:center; gap:8px; margin-top:14px; padding-top:9px; min-height:24px; user-select:none; -webkit-user-select:none;
-      border-top:1px solid var(--edge); color:var(--quiet); font-size:11px; }
-    .legend-items { display:flex; flex-wrap:wrap; gap:6px 14px; flex:1; min-width:0; align-self:stretch; align-items:center; }
-    .legend span { display:inline-flex; align-items:center; gap:5px; }
-    .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; }
-    .legend i.k-planned { outline:1px solid var(--edge); }
 
     .pop {
       position:absolute; top:50px; right:10px; z-index:20; display:flex; flex-direction:column;
@@ -1098,6 +1116,7 @@
       super();
       this.attachShadow({ mode: "open" });
       this._view = cleanView(readStoredView());
+      this._view.compact = readCompact() ?? this._view.compact;
       this._menu = null;
       this._selection = null;
       this._copied = false;
@@ -1152,7 +1171,7 @@
         const places = this._places();
         const ids = places.flatMap((place) => [place.today, place.tomorrow, place.status, place.event, place.emergency,
           place.planned, place.probable, place.statusToday, place.statusTomorrow, place.updated,
-          place.lastKnown, place.outage, place.notice, place.group]).filter(Boolean);
+          place.lastKnown, place.outage, place.notice, place.group]).concat(this._config.power_entity ?? []).filter(Boolean);
         const seen = this._seen ?? {};
         entitiesChanged = places.length !== this._placeCount || ids.some((id) => states?.[id] !== seen[id]);
         this._placeCount = places.length;
@@ -1185,6 +1204,7 @@
     }
 
     getCardSize() {
+      if (this._view?.compact === "on") return 3;
       return this._config?.show_tomorrow === false ? 4 : 5;
     }
 
@@ -1196,7 +1216,7 @@
       try {
         const result = await this._hass.callWS({ type: "frontend/get_user_data", key: USER_DATA_KEY });
         if (result?.value) {
-          this._view = cleanView(result.value);
+          this._view = { ...cleanView(result.value), compact: readCompact() ?? this._view.compact };
           this._cacheView();
           if (readFrame() === null && result.value.frame) writeFrame(this._view.frame);
           this._update(true);
@@ -1216,7 +1236,8 @@
 
     _saveView() {
       this._cacheView();
-      this._hass?.callWS({ type: "frontend/set_user_data", key: USER_DATA_KEY, value: this._view })
+      const { compact, ...shared } = this._view;
+      this._hass?.callWS({ type: "frontend/set_user_data", key: USER_DATA_KEY, value: shared })
         .catch(() => {});
     }
 
@@ -1277,6 +1298,23 @@
 
     // What is happening at this place right now: live, possible, planned or missing.
     _placeNow(place) {
+      const power = this._powerNow(place);
+      if (power !== null) {
+        const scheduled = this._placeScheduled(place);
+        if (!power && scheduled === "emergency") return "emergency";
+        return power ? "live" : "planned";
+      }
+      return this._placeScheduled(place);
+    }
+
+    // The optional power sensor belongs to the first (main) place only.
+    _powerNow(place) {
+      if (this._demo || !this._config?.power_entity) return null;
+      if (place?.today !== this._places()[0]?.today) return null;
+      return powerState(this._hass, this._config.power_entity);
+    }
+
+    _placeScheduled(place) {
       if (place.today === this._active?.today && this._todayData) {
         if (this._todayData.emergency) return "emergency";
         return this._todayData.slots[Math.floor(this._clock.minutes / MINUTES_PER_SLOT)] ?? "missing";
@@ -1321,11 +1359,23 @@
         this._yasnoCache[place.today] = loading;
         const start = new Date(Date.now() - 36 * 3600e3).toISOString();
         const end = new Date(Date.now() + 60 * 3600e3).toISOString();
+        let failed = false;
         const fetch = (id) => id
-          ? this._hass.callApi("GET", `calendars/${id}?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`).catch(() => [])
+          ? this._hass.callApi("GET", `calendars/${id}?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`)
+            .catch(() => { failed = true; return []; })
           : Promise.resolve([]);
         Promise.all([fetch(place.planned), fetch(place.probable), fetch(place.lastKnown)]).then(([planned, probable, lastKnown]) => {
-          this._yasnoCache[place.today] = { key, data: { planned: planned ?? [], probable: probable ?? [], lastKnown: lastKnown ?? [] } };
+          if (failed) {
+            // Never show «no outages» for a failed request: say so and try again in a minute.
+            this._yasnoCache[place.today] = { key, data: { error: true } };
+            setTimeout(() => {
+              if (!this._yasnoCache?.[place.today]?.data?.error) return;
+              delete this._yasnoCache[place.today];
+              if (this._active?.today === place.today) this._update(true);
+            }, 60000);
+          } else {
+            this._yasnoCache[place.today] = { key, data: { planned: planned ?? [], probable: probable ?? [], lastKnown: lastKnown ?? [] } };
+          }
           if (this._active?.today === place.today) this._update(true);
         });
       }
@@ -1353,6 +1403,15 @@
     }
 
     _readSchedules(clock) {
+      if (!this._demo) {
+        const anchor = this._hass?.states?.[this._active.today];
+        if (this._hass?.states && (!anchor || anchor.state === "unavailable")) {
+          const note = anchor ? "Інтеграція недоступна" : "Сенсор не знайдено";
+          this._todayData = missingDay(note);
+          this._tomorrowData = missingDay(note);
+          return;
+        }
+      }
       if (!this._demo && this._active.source === "dtek") {
         const states = this._hass?.states ?? {};
         const cache = this._yasnoEvents(this._active, clock);
@@ -1524,9 +1583,13 @@
     _dayNote(dayKey) {
       const data = dayKey === "today" ? this._todayData : this._tomorrowData;
       const selection = this._selection?.day === dayKey ? this._selection : null;
+      if (selection?.hint === 2) return `<span class="dnote sel">${escapeHtml(this._statsText())}</span>`;
       if (selection?.hint) {
         const next = plannedSummary(this._todayData, this._tomorrowData, this._clock.minutes);
-        if (!next.time) return `<span class="dnote sel">${escapeHtml(next.label)}</span>`;
+        if (!next.time) {
+          const label = !this._todayData.published && !this._tomorrowData.published ? "Графіка ще немає" : "Більше відключень немає";
+          return `<span class="dnote sel">${label}</span>`;
+        }
         const head = next.label.endsWith("зараз") ? "Зараз" : next.label.includes("завтра") ? "Завтра" : "Наступне";
         // Short countdown: whole hours from 3 h on, so the note fits a narrow card.
         const short = next.countdown.replace(/^до кінця /, "ще ").replace(/^через /, "за ")
@@ -1539,7 +1602,35 @@
       }
       if (data.emergency) return `<span class="dnote emnote">${data.published ? "за графіком · діють ГАВ" : "діють ГАВ"}</span>`;
       if (data.probableOnly) return '<span class="dnote">ймовірні — смугами</span>';
+      if (dayKey === "today" && data.published) {
+        const power = this._powerNow(this._active);
+        const slot = data.slots[Math.floor(this._clock.minutes / MINUTES_PER_SLOT)];
+        if (power === true && slot === "planned") return '<span class="dnote sel">фактично: світло є</span>';
+        if (power === false && slot === "live") return '<span class="dnote sel">фактично: світла немає</span>';
+      }
       return "";
+    }
+
+    // Second tap on «Сьогодні»: hours without power today and when the schedule was updated.
+    _statsText() {
+      const data = this._todayData;
+      const parts = [];
+      if (data.published) {
+        const hours = (kind) => data.slots.filter((slot) => slot === kind).length / 2;
+        const fmt = (value) => String(value).replace(".", ",");
+        const planned = hours("planned");
+        const possible = hours("possible");
+        parts.push(planned ? `без світла ${fmt(planned)} год${possible ? ` (+${fmt(possible)})` : ""}` : possible ? `можливо ${fmt(possible)} год` : "без відключень");
+      } else {
+        parts.push("графіка немає");
+      }
+      const updated = this._demo ? null : updatedAt(this._hass, this._active);
+      if (updated) {
+        const kyiv = kyivParts(updated);
+        const time = `${String(Math.floor(kyiv.minutes / 60)).padStart(2, "0")}:${String(kyiv.minutes % 60).padStart(2, "0")}`;
+        parts.push(`оновл. ${kyiv.date === this._clock.date ? time : `${kyiv.date.slice(8, 10)}.${kyiv.date.slice(5, 7)} ${time}`}`);
+      }
+      return parts.join(" · ");
     }
 
     _segmented(key, options, current = this._view[key]) {
@@ -1735,7 +1826,10 @@
       if (viewButton) {
         this._view = { ...this._view, [viewButton.dataset.view]: viewButton.dataset.value };
         if (viewButton.dataset.view === "tomorrow" || viewButton.dataset.view === "compact") this._menu = null;
-        if (viewButton.dataset.view === "compact") this._clearSelection(false);
+        if (viewButton.dataset.view === "compact") {
+          this._clearSelection(false);
+          writeCompact(viewButton.dataset.value);
+        }
         if (viewButton.dataset.view === "frame") writeFrame(viewButton.dataset.value);
         this._saveView();
         this._render();
@@ -1760,9 +1854,9 @@
       }
       if (action === "next") {
         if (this._menu) this._menu = null;
-        const on = this._selection?.hint;
+        const step = this._selection?.hint ? (this._selection.hint === 2 ? 0 : 2) : 1;
         clearTimeout(this._selectionTimer);
-        this._selection = on ? null : { day: "today", index: -2, hint: true };
+        this._selection = step ? { day: "today", index: -2, hint: step } : null;
         if (this._selection) this._selectionTimer = setTimeout(() => this._clearSelection(), SELECTION_TIMEOUT);
         this._render();
         return;
@@ -2132,6 +2226,12 @@
         }
         this._emit();
         this._render();
+      } else if (el.tagName === "SELECT" && el.dataset.kind === "power") {
+        this._config = { ...this._config };
+        if (el.value) this._config.power_entity = el.value;
+        else delete this._config.power_entity;
+        this._emit();
+        this._render();
       } else if (el.dataset?.kind === "toggle") {
         this._config = { ...this._config };
         if (el.checked) delete this._config[el.dataset.key];
@@ -2209,6 +2309,23 @@
         `</select></label>`;
     }
 
+    _powerField() {
+      const value = this._config.power_entity ?? "";
+      const states = this._hass?.states ?? {};
+      const options = Object.keys(states).filter((id) => id.startsWith("binary_sensor.") ||
+        (id.startsWith("sensor.") && (states[id]?.attributes?.unit_of_measurement === "V" || states[id]?.attributes?.device_class === "voltage")))
+        .sort((a, b) => this._sensorName(a).localeCompare(this._sensorName(b), "uk"));
+      if (value && !options.includes(value)) options.unshift(value);
+      const label = "Датчик наявності світла";
+      return `<label class="f"><span class="lab">${label}</span>${edIcon("cal", value ? "ok" : "")}` +
+        `<span class="val${value ? "" : " empty"}"><b>${escapeHtml(value ? this._sensorName(value) : "Не вибрано")}</b>` +
+        `${value && this._sensorName(value) !== value ? `<small>${escapeHtml(value)}</small>` : ""}</span>${edIcon("chevron", "chev")}` +
+        `<select data-kind="power" aria-label="${label}">` +
+        `<option value=""${value ? "" : " selected"}>— не вибрано —</option>` +
+        options.map((id) => `<option value="${escapeHtml(id)}"${id === value ? " selected" : ""}>${escapeHtml(this._sensorName(id))}</option>`).join("") +
+        `</select></label>`;
+    }
+
     _autoMarkup() {
       const places = this._autoPlaces();
       const clock = kyivTime();
@@ -2273,6 +2390,8 @@
           </div>
           <div class="sec"><h4>Відображення</h4>
             ${toggle("show_tomorrow", "Шкала «Завтра»")}
+            ${this._powerField()}
+            <div class="desc">Необов'язково. Датчик, який знає, чи є світло зараз (наприклад, мережа з інвертора). Лампочка першого міста показуватиме факт, а при розбіжності з графіком біля «Сьогодні» з'явиться «фактично: …».</div>
           </div>
         </div>`;
     }
