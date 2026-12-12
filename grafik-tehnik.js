@@ -5,7 +5,7 @@
   // Name used up to Alpha 0.5.1; still registered so existing dashboards keep working.
   const LEGACY_TAG = "svitla-ryska-card";
   const EDITOR_TAG = "grafik-tehnik-editor";
-  const VERSION = "Alpha 0.9.0";
+  const VERSION = "Alpha 0.9.1";
   const SLOTS_PER_DAY = 48;
   const MINUTES_PER_SLOT = 30;
   const MINUTES_PER_DAY = SLOTS_PER_DAY * MINUTES_PER_SLOT;
@@ -590,7 +590,8 @@
   };
   const QUALITY_LABEL = { partial: "частково", forecast: "прогноз", probable_only: "ймовірні" };
   const RDN_REASONS = { unavailable: "Інтеграція недоступна", missing_entity: "Сенсор не знайдено", calendar_read: "Не вдалося прочитати календар",
-    stale: "Графік застарів", invalid: "Некоректні дані графіка", empty: "Немає даних", unpublished: "Графік ще не опубліковано" };
+    stale: "Графік застарів", invalid: "Некоректні дані графіка", empty: "Немає даних", unpublished: "Графік ще не опубліковано",
+    loading: "Завантаження графіка…", dst_unverified_grid: "Перехід часу: дані не перевірено" };
 
   const rdnIdCache = new WeakMap();
   function rdnEntityIds(hass) {
@@ -621,7 +622,9 @@
     return {
       installed: Boolean(registry || services || ids.length),
       ok: versions.includes(1) && Boolean(services?.upsert_outage_source && services?.delete_outage_source),
-      loading: ids.length > 0 && (!registry || registry.state === "unavailable"),
+      // A restart: the registry or a profile is briefly unavailable (not a leftover «restored» entity).
+      loading: ids.length > 0 && (!registry || registry.state === "unavailable" ||
+        ids.some((id) => states[id]?.state === "unavailable" && !states[id]?.attributes?.restored)),
     };
   }
 
@@ -726,7 +729,8 @@
       const source = sourceOfAdapter(attrs.adapter);
       const entityId = profile.entity_id || rdnEntityIds(hass).find((eid) => hass?.states?.[eid] === profile);
       base = { ...placeFromRoles(source, attrs.anchor_entity, attrs.entities), profile: entityId,
-        label: String(attrs.label ?? ""), revision: attrs.revision };
+        label: String(attrs.label ?? ""), revision: attrs.revision,
+        broken: Array.isArray(attrs.broken_roles) ? attrs.broken_roles.filter((role) => typeof role === "string") : [] };
       if (!source) base.unsupported = true;
       rdnCacheStore(id, { adapter: attrs.adapter, anchor_entity: attrs.anchor_entity ?? "", entities: attrs.entities ?? {}, label: attrs.label ?? "" });
     } else {
@@ -2772,7 +2776,7 @@
     async _rdnSave() {
       const form = this._rdn;
       if (!form || form.status === "saving" || this._rdnProblems(form).length) return;
-      const label = form.label.trim() || this._anchorLabel(form.source, form.anchor) || "Джерело відключень";
+      const label = (form.label.trim() || this._anchorLabel(form.source, form.anchor) || "Джерело відключень").slice(0, 120);
       const data = { source_id: form.id, expected_revision: form.expected, schema_version: 1, label, adapter: ADAPTERS[form.source],
         timezone: "Europe/Kyiv", anchor_entity: form.anchor, entities: this._rdnEntities(form) };
       form.status = "saving";
@@ -2982,7 +2986,7 @@
       const problems = this._rdnProblems(form);
       const busy = form.status === "saving" || form.status === "waiting";
       return `<div class="rform">
-        ${this._textField("Назва спільного джерела", form.label, 'data-kind="rdn-label"', this._anchorLabel(form.source, form.anchor) || "Наприклад, Квартира · черга 4.1")}
+        ${this._textField("Назва спільного джерела", form.label, 'data-kind="rdn-label" maxlength="120"', this._anchorLabel(form.source, form.anchor) || "Наприклад, Квартира · черга 4.1")}
         <div class="seg" role="group" aria-label="Інтеграція">
           ${Object.entries(SOURCE_BUTTONS).map(([key, label]) => `<button type="button" data-rdn="adapter" data-v="${key}" class="${form.source === key ? "on" : ""}" aria-pressed="${form.source === key}">${label}</button>`).join("")}
         </div>
@@ -3018,6 +3022,8 @@
       const rows = places.map((place) => {
         const title = place.link ? (place.name || "Профіль РДН") : this._anchorLabel(place.source, place.today) || place.name || place.today;
         const state = !place.link ? ["", "не пов'язано"]
+          : place.profile && place.broken?.length
+            ? ["bad", `пов'язано · ревізія ${place.revision ?? "?"} · не знайдено: ${place.broken.map((role) => ROLE_INFO[role]?.[0] ?? role).join(", ")}`]
           : place.profile ? ["ok", `пов'язано · ревізія ${place.revision ?? "?"}`]
           : place.loading ? ["", "профіль завантажується…"] : ["bad", "профіль не знайдено"];
         const key = escapeHtml(place.key);
