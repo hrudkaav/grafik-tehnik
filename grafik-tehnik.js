@@ -5,7 +5,7 @@
   // Name used up to Alpha 0.5.1; still registered so existing dashboards keep working.
   const LEGACY_TAG = "svitla-ryska-card";
   const EDITOR_TAG = "grafik-tehnik-editor";
-  const VERSION = "Alpha 0.8.4";
+  const VERSION = "Alpha 0.9.0";
   const SLOTS_PER_DAY = 48;
   const MINUTES_PER_SLOT = 30;
   const MINUTES_PER_DAY = SLOTS_PER_DAY * MINUTES_PER_SLOT;
@@ -565,6 +565,181 @@
     return REGIONS.find(([key]) => text.startsWith(key))?.[1] ?? text;
   }
 
+  // ---- «РДН · ТЕХНіКА» (optional): shared outage sources, contract v1.
+  // Nothing here runs unless the card config links a place to a profile or the
+  // editor is open; without the integration the card works exactly as before.
+  const RDN_DOMAIN = "rdn_tehnika";
+  const ADAPTERS = { alerts: "alerts_energy_outages", svitlo: "svitlo_live", yasno: "yasno_outages", dtek: "dtek_monitor" };
+  const sourceOfAdapter = (adapter) => Object.keys(ADAPTERS).find((key) => ADAPTERS[key] === adapter) ?? "";
+  // Profile role → field of a card place.
+  const RDN_ROLES = {
+    alerts: { today: "today", tomorrow: "tomorrow", data_status: "status", schedule_change: "event" },
+    svitlo: { electricity: "today", emergency: "emergency" },
+    yasno: { planned_calendar: "planned", probable_calendar: "probable", status_today: "statusToday", status_tomorrow: "statusTomorrow", updated: "updated" },
+    dtek: { planned_calendar: "today", possible_calendar: "probable", last_known_calendar: "lastKnown", status_today: "statusToday",
+      status_tomorrow: "statusTomorrow", outage_status: "outage", notice: "notice", group: "group", updated: "updated" },
+  };
+  const RDN_REQUIRED = { alerts: ["today"], svitlo: ["electricity"], yasno: ["planned_calendar", "status_today"], dtek: ["planned_calendar", "status_today"] };
+  const ROLE_INFO = {
+    today: ["Графік на сьогодні", "sensor"], tomorrow: ["Графік на завтра", "sensor"], data_status: ["Статус даних (ГАВ)", "sensor"],
+    schedule_change: ["Подія зміни графіка", "event"], electricity: ["Сенсор Electricity", "sensor"], emergency: ["Аварійні відключення", "binary_sensor"],
+    planned_calendar: ["Календар планових", "calendar"], probable_calendar: ["Календар ймовірних", "calendar"],
+    possible_calendar: ["Календар можливих", "calendar"], last_known_calendar: ["Останній відомий графік", "calendar"],
+    status_today: ["Статус на сьогодні", "sensor"], status_tomorrow: ["Статус на завтра", "sensor"], outage_status: ["Стан відключення", "sensor"],
+    notice: ["Оголошення оператора", "sensor"], group: ["Група графіка", "sensor"], updated: ["Оновлення графіка", "sensor"],
+  };
+  const QUALITY_LABEL = { partial: "частково", forecast: "прогноз", probable_only: "ймовірні" };
+  const RDN_REASONS = { unavailable: "Інтеграція недоступна", missing_entity: "Сенсор не знайдено", calendar_read: "Не вдалося прочитати календар",
+    stale: "Графік застарів", invalid: "Некоректні дані графіка", empty: "Немає даних", unpublished: "Графік ще не опубліковано" };
+
+  const rdnIdCache = new WeakMap();
+  function rdnEntityIds(hass) {
+    const registry = hass?.entities;
+    if (registry && typeof registry === "object") {
+      if (!rdnIdCache.has(registry)) rdnIdCache.set(registry, Object.keys(registry).filter((id) => registry[id]?.platform === RDN_DOMAIN));
+      const ids = rdnIdCache.get(registry);
+      if (ids.length) return ids;
+    }
+    const states = hass?.states;
+    if (!states) return [];
+    if (!rdnIdCache.has(states)) rdnIdCache.set(states, Object.keys(states).filter((id) => states[id]?.attributes?.integration === RDN_DOMAIN));
+    return rdnIdCache.get(states);
+  }
+  function rdnProfiles(hass) {
+    const states = hass?.states ?? {};
+    return rdnEntityIds(hass).map((id) => states[id]).filter((st) => st?.attributes?.integration === RDN_DOMAIN &&
+      st.attributes.source_kind === "tehnika_outage_source" && st.attributes.schema_version === 1 && st.attributes.source_id);
+  }
+  const rdnProfile = (hass, id) => rdnProfiles(hass).find((st) => st.attributes.source_id === id) ?? null;
+  function rdnRegistry(hass) {
+    const states = hass?.states ?? {};
+    const ids = rdnEntityIds(hass);
+    const registry = ids.map((id) => states[id]).find((st) => st?.attributes?.source_kind === "tehnika_outage_registry" &&
+      st.attributes.integration === RDN_DOMAIN);
+    const services = hass?.services?.[RDN_DOMAIN] ?? null;
+    const versions = Array.isArray(registry?.attributes?.protocol_versions) ? registry.attributes.protocol_versions : [];
+    return {
+      installed: Boolean(registry || services || ids.length),
+      ok: versions.includes(1) && Boolean(services?.upsert_outage_source && services?.delete_outage_source),
+      loading: ids.length > 0 && (!registry || registry.state === "unavailable"),
+    };
+  }
+
+  // Last known bindings of each linked profile: used only to keep showing a place
+  // (with a warning) when its profile disappears.
+  const RDN_CACHE_KEY = "grafik-tehnik:rdn";
+  function rdnCacheAll() {
+    try {
+      const all = JSON.parse(localStorage.getItem(RDN_CACHE_KEY) || "{}");
+      return all && typeof all === "object" ? all : {};
+    } catch (error) {
+      return {};
+    }
+  }
+  function rdnCacheStore(id, value) {
+    try {
+      const all = rdnCacheAll();
+      if (JSON.stringify(all[id]) === JSON.stringify(value)) return;
+      all[id] = value;
+      localStorage.setItem(RDN_CACHE_KEY, JSON.stringify(all));
+    } catch (error) {
+      // Storage can be unavailable in private browsing.
+    }
+  }
+
+  // UUID v4 from getRandomValues: randomUUID is missing outside https (http://homeassistant.local).
+  function uuid4() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  function placeFromRoles(source, anchor, entities) {
+    const place = { today: anchor || "", tomorrow: source === "alerts" ? "" : anchor || "", source, status: "", event: "" };
+    for (const [role, field] of Object.entries(RDN_ROLES[source] ?? {})) {
+      if (entities?.[role]) place[field] = entities[role];
+    }
+    if (source === "dtek") place.planned = place.today;
+    return place;
+  }
+  function rolesFromPlace(source, place) {
+    const roles = {};
+    for (const [role, field] of Object.entries(RDN_ROLES[source] ?? {})) {
+      if (place?.[field]) roles[role] = place[field];
+    }
+    return roles;
+  }
+
+  // One day of the server model → the card's half-hour cells. Unknown parts stay
+  // unknown (grey); the reference schedule during ГАВ is shown only as a reference.
+  function modelDay(day, date) {
+    if (!day || typeof day !== "object") return missingDay("Немає даних РДН");
+    if (day.date !== date) return missingDay(day.date && day.date < date ? "Графік застарів" : "Немає даних");
+    const status = day.status;
+    if (status === "not_published") return missingDay("Графік ще не опубліковано");
+    if (!["ok", "no_outages", "emergency"].includes(status)) {
+      return missingDay(RDN_REASONS[day.reason] ?? (status === "error" ? "Помилка даних" : "Немає даних"));
+    }
+    const list = (items) => (Array.isArray(items) ? items : []).filter((item) => item && item.start && item.end);
+    const intervals = list(day.intervals);
+    const slots = Array(SLOTS_PER_DAY).fill(day.quality === "probable_only" ? "missing" : "live");
+    paintEvents(slots, list(day.unknown_intervals), date, "missing");
+    paintEvents(slots, intervals.filter((item) => item.kind === "possible"), date, "possible");
+    paintEvents(slots, intervals.filter((item) => item.kind === "planned"), date, "planned");
+    const result = { slots, note: "", published: true, updated: day.source_updated || null };
+    if (status === "emergency") {
+      result.emergency = true;
+      const reference = list(day.reference_intervals);
+      if (reference.length) {
+        paintEvents(slots, reference, date, "planned");
+        result.reference = true;
+      } else if (!intervals.length) {
+        return { ...missingDay("ГАВ · графіка немає"), emergency: true };
+      }
+    }
+    if (QUALITY_LABEL[day.quality]) result.quality = day.quality;
+    if (day.quality === "probable_only") result.probableOnly = true;
+    return result;
+  }
+  function modelStateNow(attrs, clock) {
+    const day = modelDay(attrs?.today, clock.date);
+    if (day.emergency) return "emergency";
+    if (!day.published) return "missing";
+    return day.slots[Math.floor(clock.minutes / MINUTES_PER_SLOT)] ?? "missing";
+  }
+
+  const hasPlaces = (config) => Boolean(config?.today_entity || config?.rdn_source_id ||
+    (Array.isArray(config?.rdn_sources) && config.rdn_sources.length) ||
+    (Array.isArray(config?.locations) && config.locations.some((item) => item?.today_entity || item?.rdn_source_id)));
+  const hasLinks = (config) => Boolean(config?.rdn_source_id || (Array.isArray(config?.rdn_sources) && config.rdn_sources.length) ||
+    (Array.isArray(config?.locations) && config.locations.some((item) => item?.rdn_source_id)));
+
+  // A place linked to a profile: its adapter and entities come from the profile.
+  function linkedPlace(id, override, hass) {
+    const profile = rdnProfile(hass, id);
+    let base;
+    if (profile) {
+      const attrs = profile.attributes;
+      const source = sourceOfAdapter(attrs.adapter);
+      const entityId = profile.entity_id || rdnEntityIds(hass).find((eid) => hass?.states?.[eid] === profile);
+      base = { ...placeFromRoles(source, attrs.anchor_entity, attrs.entities), profile: entityId,
+        label: String(attrs.label ?? ""), revision: attrs.revision };
+      if (!source) base.unsupported = true;
+      rdnCacheStore(id, { adapter: attrs.adapter, anchor_entity: attrs.anchor_entity ?? "", entities: attrs.entities ?? {}, label: attrs.label ?? "" });
+    } else {
+      const cached = rdnCacheAll()[id];
+      base = cached ? { ...placeFromRoles(sourceOfAdapter(cached.adapter), cached.anchor_entity, cached.entities), label: String(cached.label ?? "") }
+        : { today: "", tomorrow: "", source: "", status: "", event: "", label: "" };
+      if (rdnRegistry(hass).loading) base.loading = true;
+      else base.lost = true;
+    }
+    const name = String(override ?? "").trim();
+    return { ...base, key: `rdn:${id}`, link: id, name: name || base.label || "", fixedName: Boolean(name || base.label) };
+  }
+
   function discoverPlaces(hass, source = "alerts") {
     if (source === "dtek") {
       const registry = hass?.entities ?? {};
@@ -625,20 +800,38 @@
       found.find((group) => group.device && group.device === deviceOf(today))?.tomorrow || "";
     const list = [];
     const add = (today, tomorrow, name) => {
-      if (!today || list.some((place) => place.today === today)) return;
-      list.push({ today, tomorrow: source !== "alerts" ? today : tomorrow || "", name: String(name ?? "").trim(), source });
+      if (!today || list.some((place) => !place.link && place.today === today)) return;
+      list.push({ key: today, today, tomorrow: source !== "alerts" ? today : tomorrow || "", name: String(name ?? "").trim(), source });
     };
-    add(config.today_entity, (source === "alerts" && config.tomorrow_entity) || pairFor(config.today_entity), config.location);
+    const link = (id, name) => {
+      if (typeof id !== "string" || !id || list.some((place) => place.link === id)) return;
+      list.push(linkedPlace(id, name, hass));
+    };
+    if (config.rdn_source_id) link(config.rdn_source_id, config.location);
+    else add(config.today_entity, (source === "alerts" && config.tomorrow_entity) || pairFor(config.today_entity), config.location);
     if (isManual(config)) {
       for (const item of Array.isArray(config.locations) ? config.locations : []) {
         if (!item || typeof item !== "object") continue;
-        add(item.today_entity, item.tomorrow_entity || pairFor(item.today_entity), item.name);
+        if (item.rdn_source_id) link(item.rdn_source_id, item.name);
+        else add(item.today_entity, item.tomorrow_entity || pairFor(item.today_entity), item.name);
       }
     } else {
       const own = deviceOf(config.today_entity);
       for (const group of found) {
         if (own && group.device === own) continue;
         add(group.today, group.tomorrow, "");
+      }
+      // Linked profiles take the place of the found place with the same anchor.
+      for (const id of Array.isArray(config.rdn_sources) ? config.rdn_sources : []) {
+        if (typeof id !== "string" || !id || list.some((place) => place.link === id)) continue;
+        const place = linkedPlace(id, "", hass);
+        const at = place.today ? list.findIndex((other) => !other.link && other.source === place.source && other.today === place.today) : -1;
+        if (at >= 0) {
+          if (!place.fixedName && list[at].name) place.name = list[at].name;
+          list[at] = place;
+        } else {
+          list.push(place);
+        }
       }
     }
     const names = config.names && typeof config.names === "object" ? config.names : {};
@@ -649,8 +842,9 @@
       byDevice.get(entry.device_id).push(id);
     }
     for (const place of list) {
+      if (place.link) continue;
       const siblings = byDevice.get(deviceOf(place.today)) ?? [];
-      if (source === "yasno") {
+      if (place.source === "yasno") {
         const base = place.today.replace(/^sensor\./, "").replace(/_electricity$/, "");
         for (const [key, [domain, suffix]] of Object.entries(YASNO_PARTS)) {
           place[key] = siblings.find((id) => id.startsWith(`${domain}.`) && id.endsWith(suffix)) ||
@@ -660,7 +854,7 @@
         place.event = "";
         continue;
       }
-      if (source === "dtek") {
+      if (place.source === "dtek") {
         const base = place.today.replace(/^calendar\./, "").replace(/_outage_schedule$/, "");
         place.planned = place.today;
         for (const [key, [domain, suffix]] of Object.entries(DTEK_PARTS)) {
@@ -672,7 +866,7 @@
         place.event = "";
         continue;
       }
-      if (source === "svitlo") {
+      if (place.source === "svitlo") {
         const guess = place.today.replace(/^sensor\./, "binary_sensor.").replace(/_electricity$/, "_emergency_outages");
         place.emergency = siblings.find((id) => id.startsWith("binary_sensor.") && id.endsWith("_emergency_outages")) ||
           (hass?.states?.[guess] ? guess : "");
@@ -684,6 +878,11 @@
       place.event = siblings.find((id) => id.startsWith("event.") && id.endsWith("_schedule_change")) || "";
     }
     for (const place of list) {
+      if (!place.today) {
+        if (!place.name) place.name = "Профіль РДН";
+        continue;
+      }
+      const source = place.source;
       const device = hass?.devices?.[deviceOf(place.today)];
       place.device = device?.name_by_user || device?.name || "";
       const friendly = hass?.states?.[place.today]?.attributes?.friendly_name ?? "";
@@ -696,7 +895,7 @@
         ? cleanPlaceName(device?.name_by_user) || regionLabel(hass?.states?.[place.today]?.attributes?.region)
         : cleanPlaceName(device?.name_by_user) || cleanPlaceName(device?.name) ||
           cleanPlaceName(hass?.states?.[place.today]?.attributes?.area);
-      if (!place.name) place.name = String(names[place.today] ?? "").trim() || place.autoName;
+      if (!place.name) place.name = (place.link ? "" : String(names[place.today] ?? "").trim()) || place.autoName;
     }
     return list;
   }
@@ -730,6 +929,8 @@
   }
 
   function placeStateNow(hass, place, clock) {
+    if (place.profile) return modelStateNow(hass?.states?.[place.profile]?.attributes, clock);
+    if (place.link && (!place.today || place.loading)) return "missing";
     const states = hass?.states ?? {};
     if (place.source === "dtek") {
       if (dtekEmergency(hass, place)) return "emergency";
@@ -908,6 +1109,7 @@
     .dnote { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--quiet); font-size:13px; font-weight:500; }
     .dnote.sel { color:var(--fcink); }
     .dnote.emnote { color:var(--em); font-size:12px; font-weight:400; }
+    .pop.place .mi em.lost { color:var(--em); font-style:normal; }
     .bar.em { outline:1.5px solid var(--em); outline-offset:2px; border-radius:8px; }
 
     .day-head { display:flex; align-items:center; gap:6px; min-height:24px; margin-top:12px; user-select:none; -webkit-user-select:none; }
@@ -1152,7 +1354,7 @@
       if (!config) throw new Error("Некоректна конфігурація картки");
       this._config = { ...DEFAULTS, ...config };
       // The old default «Миколаїв» is only for Alerts cards; Svitlo names places by region.
-      if (config.location === undefined && sourceOf(config) !== "alerts") this._config.location = "";
+      if (config.location === undefined && (sourceOf(config) !== "alerts" || config.rdn_source_id)) this._config.location = "";
       this._selection = null;
       this._update(true);
     }
@@ -1167,9 +1369,9 @@
       if (!this._config) return;
       const states = hass?.states;
       let entitiesChanged = false;
-      if (this._config.today_entity) {
+      if (hasPlaces(this._config)) {
         const places = this._places();
-        const ids = places.flatMap((place) => [place.today, place.tomorrow, place.status, place.event, place.emergency,
+        const ids = places.flatMap((place) => [place.profile, place.today, place.tomorrow, place.status, place.event, place.emergency,
           place.planned, place.probable, place.statusToday, place.statusTomorrow, place.updated,
           place.lastKnown, place.outage, place.notice, place.group]).concat(this._config.power_entity ?? []).filter(Boolean);
         const seen = this._seen ?? {};
@@ -1250,11 +1452,11 @@
       if (!this._config) return;
       const clock = kyivTime();
       const states = this._hass?.states;
-      this._demo = !this._config.today_entity;
+      this._demo = !hasPlaces(this._config);
       const demo = this._demo ? this._demoStates(clock) : null;
       const active = this._activePlace();
       this._active = active;
-      const todayEntity = demo ? demo.today : states?.[active.today];
+      const todayEntity = demo ? demo.today : states?.[active.profile || active.today];
       const tomorrowEntity = demo ? demo.tomorrow : states?.[active.tomorrow];
       const changed = force || clock.date !== this._date ||
         todayEntity !== this._todayEntity || tomorrowEntity !== this._tomorrowEntity;
@@ -1280,7 +1482,9 @@
       const config = this._config;
       const hass = this._hass;
       const cacheKey = [config, hass?.entities, hass?.devices];
-      if (this._placesCache && this._placesCache.key.every((value, i) => value === cacheKey[i])) {
+      if (hasLinks(config)) cacheKey.push(...rdnEntityIds(hass).map((id) => hass?.states?.[id]));
+      if (this._placesCache && this._placesCache.key.length === cacheKey.length &&
+        this._placesCache.key.every((value, i) => value === cacheKey[i])) {
         return this._placesCache.list;
       }
       const list = computePlaces(config, hass);
@@ -1290,9 +1494,10 @@
 
     _activePlace() {
       const config = this._config;
-      if (!config.today_entity) return { today: "", tomorrow: "", name: config.location };
+      if (!hasPlaces(config)) return { today: "", tomorrow: "", name: config.location };
       const places = this._places();
-      return places.find((place) => place.today === this._view.place) ?? places[0] ??
+      return places.find((place) => place.key === this._view.place) ??
+        places.find((place) => !place.link && place.today === this._view.place) ?? places[0] ??
         { today: config.today_entity, tomorrow: config.tomorrow_entity, name: config.location, source: sourceOf(config) };
     }
 
@@ -1310,12 +1515,12 @@
     // The optional power sensor belongs to the first (main) place only.
     _powerNow(place) {
       if (this._demo || !this._config?.power_entity) return null;
-      if (place?.today !== this._places()[0]?.today) return null;
+      if (!place || place.key !== this._places()[0]?.key) return null;
       return powerState(this._hass, this._config.power_entity);
     }
 
     _placeScheduled(place) {
-      if (place.today === this._active?.today && this._todayData) {
+      if (place.key === this._active?.key && this._todayData) {
         if (this._todayData.emergency) return "emergency";
         return this._todayData.slots[Math.floor(this._clock.minutes / MINUTES_PER_SLOT)] ?? "missing";
       }
@@ -1324,11 +1529,12 @@
 
     _placeLabel(place) {
       const states = this._hass?.states ?? {};
+      if (place.link && (place.profile || !place.today)) return { name: place.name || "Профіль РДН", queue: "", lost: Boolean(place.lost) };
       const queue = placeQueue(states[place.today]) || placeQueue(states[place.event]) || placeQueue(states[place.status]) ||
         (place.source === "dtek" ? dtekQueue(this._hass, place) : "") ||
         (place.source === "yasno" ? yasnoQueue(String(states[place.today]?.attributes?.friendly_name ?? "").replace(/\s*electricity\s*$/i, "")) : "") ||
-        (place.today === this._active?.today ? this._queue : "");
-      if (place.name) return { name: place.name, queue };
+        (place.key === this._active?.key ? this._queue : "");
+      if (place.name) return { name: place.name, queue, lost: Boolean(place.lost) };
       return { name: queue ? `Черга ${queue}` : "Без назви", queue: "" };
     }
 
@@ -1336,10 +1542,11 @@
       return `<div class="pop tmr place" role="menu" aria-label="Населений пункт">
         <div class="title">Населений пункт</div>
         ${places.map((place) => {
-          const on = place.today === this._active.today;
-          const { name, queue } = this._placeLabel(place);
-          return `<button type="button" class="mi${on ? " on" : ""}" role="menuitemradio" aria-checked="${on}" data-place="${escapeHtml(place.today)}">` +
-            `${bulb(this._placeNow(place))}<span class="pname">${escapeHtml(name)}${queue ? ` <em>· черга ${escapeHtml(queue)}</em>` : ""}</span>${icon("check", "ck")}</button>`;
+          const on = place.key === this._active.key;
+          const { name, queue, lost } = this._placeLabel(place);
+          return `<button type="button" class="mi${on ? " on" : ""}" role="menuitemradio" aria-checked="${on}" data-place="${escapeHtml(place.key)}">` +
+            `${bulb(this._placeNow(place))}<span class="pname">${escapeHtml(name)}${queue ? ` <em>· черга ${escapeHtml(queue)}</em>` : ""}` +
+            `${lost ? ' <em class="lost">· зв\'язок із РДН втрачено</em>' : ""}</span>${icon("check", "ck")}</button>`;
         }).join("")}
       </div>`;
     }
@@ -1403,6 +1610,23 @@
     }
 
     _readSchedules(clock) {
+      if (!this._demo && this._active.link) {
+        const active = this._active;
+        this._queue = "";
+        if (active.profile) {
+          const attrs = this._hass?.states?.[active.profile]?.attributes ?? {};
+          this._todayData = modelDay(attrs.today, clock.date);
+          this._tomorrowData = modelDay(attrs.tomorrow, clock.tomorrow);
+          return;
+        }
+        if (active.loading || !active.today || active.unsupported) {
+          const note = active.loading ? "Завантаження профілю РДН…" : "Профіль РДН не знайдено";
+          this._todayData = missingDay(note);
+          this._tomorrowData = missingDay(note);
+          return;
+        }
+        // Profile lost but its last bindings are known: read them as before, with a warning.
+      }
       if (!this._demo) {
         const anchor = this._hass?.states?.[this._active.today];
         if (this._hass?.states && (!anchor || anchor.state === "unavailable")) {
@@ -1600,7 +1824,12 @@
         if (selection.index < 0) return `<span class="dnote sel">${escapeHtml(data.note)}</span>`;
         return `<span class="dnote sel">${SLOT_SHORT[selection.kind]} ${formatSlot(selection.a * 2)}–${formatSlot(selection.b * 2)}</span>`;
       }
-      if (data.emergency) return `<span class="dnote emnote">${data.published ? "за графіком · діють ГАВ" : "діють ГАВ"}</span>`;
+      if (dayKey === "today" && this._active?.link && this._active.lost) return '<span class="dnote emnote">зв\'язок із РДН втрачено</span>';
+      if (data.emergency) {
+        const text = data.reference ? "ГАВ · останній відомий графік" : data.published ? "за графіком · діють ГАВ" : "діють ГАВ";
+        return `<span class="dnote emnote">${text}</span>`;
+      }
+      if (data.quality) return `<span class="dnote">${QUALITY_LABEL[data.quality]}</span>`;
       if (data.probableOnly) return '<span class="dnote">ймовірні — смугами</span>';
       if (dayKey === "today" && data.published) {
         const power = this._powerNow(this._active);
@@ -1624,7 +1853,8 @@
       } else {
         parts.push("графіка немає");
       }
-      const updated = this._demo ? null : updatedAt(this._hass, this._active);
+      let updated = this._demo ? null : this._active.profile ? (data.updated ? new Date(data.updated) : null) : updatedAt(this._hass, this._active);
+      if (updated && Number.isNaN(updated.getTime())) updated = null;
       if (updated) {
         const kyiv = kyivParts(updated);
         const time = `${String(Math.floor(kyiv.minutes / 60)).padStart(2, "0")}:${String(kyiv.minutes % 60).padStart(2, "0")}`;
@@ -1948,6 +2178,7 @@
     cal: "M15 13h1.5v2.82l2.44 1.41-.75 1.3L15 16.69zm4-5H5v11h4.67c-.43-.91-.67-1.93-.67-3a7 7 0 0 1 7-7c1.07 0 2.09.24 3 .67zM5 21c-1.11 0-2-.9-2-2V5c0-1.11.89-2 2-2h1V1h2v2h8V1h2v2h1a2 2 0 0 1 2 2v6.1c1.24 1.26 2 2.99 2 4.9a7 7 0 0 1-7 7c-1.91 0-3.64-.76-4.9-2zm11-9.85A4.85 4.85 0 0 0 11.15 16c0 2.68 2.17 4.85 4.85 4.85A4.85 4.85 0 0 0 20.85 16c0-2.68-2.17-4.85-4.85-4.85",
     info: "M13 9h-2V7h2m0 10h-2v-6h2m-1-9A10 10 0 0 0 2 12a10 10 0 0 0 10 10 10 10 0 0 0 10-10A10 10 0 0 0 12 2",
     chevron: ICONS.chevron,
+    link: "M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7a5 5 0 0 0-5 5 5 5 0 0 0 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1M8 13h8v-2H8zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4a5 5 0 0 0 5-5 5 5 0 0 0-5-5",
   };
   const edIcon = (name, cls = "") =>
     `<svg class="ei ${cls}" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${ED_ICONS[name]}"/></svg>`;
@@ -2041,6 +2272,34 @@
     .bulb .mark { --m:${maskUrl(BULB_MARK)}; background:var(--em); }
     .b-emergency .glass { background:#141612; }
     .b-emergency { filter:drop-shadow(0 0 .7px var(--em)) drop-shadow(0 0 .7px var(--em)) drop-shadow(0 0 3px var(--emSoft)); }
+    .rrow { padding:10px 0 12px; border-bottom:1px solid var(--line); }
+    .rrow:last-of-type { border-bottom:0; }
+    .rhead { display:flex; align-items:center; gap:10px; }
+    .rhead .col { flex:1; min-width:0; }
+    .rhead b { display:block; overflow:hidden; font-weight:500; white-space:nowrap; text-overflow:ellipsis; }
+    .rhead small { display:block; color:var(--q); font-size:11px; }
+    .rhead small.ok { color:var(--accText); }
+    .rhead small.bad { color:#e57373; }
+    .rbtns { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+    .rb { height:34px; margin:0; padding:0 14px; border:1px solid var(--brd); border-radius:17px; background:transparent;
+      color:var(--accText); font:inherit; font-size:13px; cursor:pointer; }
+    .rb:hover { border-color:var(--acc); background:var(--accSoft); }
+    .rb.main { background:var(--accSoft); border-color:var(--acc); }
+    .rb.warn { color:#e57373; }
+    .rb[disabled] { opacity:.35; pointer-events:none; }
+    .rb:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+    .rform { margin-top:10px; padding:2px 12px 14px; border:1px solid var(--acc); border-radius:12px; background:var(--block); }
+    .rform .seg { flex-wrap:wrap; }
+    .rform .seg button { padding:0 12px; }
+    .roles { margin-top:12px; }
+    .role { display:flex; align-items:baseline; gap:8px; padding:5px 0; font-size:12px; border-bottom:1px dashed var(--line); }
+    .role:last-child { border-bottom:0; }
+    .role .rl { flex:none; width:42%; color:var(--q); }
+    .role .rv { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+    .role .rs { flex:none; font-size:11px; }
+    .rs.ok { color:var(--accText); } .rs.bad { color:#e57373; } .rs.wait { color:var(--q); }
+    .rmsg { margin-top:10px; padding:8px 10px; border-radius:8px; background:var(--accSoft); font-size:12px; line-height:1.45; }
+    .rmsg.bad { background:rgba(229,115,115,.14); }
   `;
 
   class GrafikTehnikEditor extends HTMLElement {
@@ -2076,16 +2335,27 @@
       if (first || dark !== this._dark) {
         this._dark = dark;
         this._render();
+        return;
       }
+      // RDN profiles or services changed: refresh the «Зв'язок із РДН» section.
+      const states = hass?.states ?? {};
+      const signature = rdnEntityIds(hass).map((id) => `${id}:${states[id]?.state ?? ""}:${states[id]?.last_updated ?? ""}:` +
+        `${states[id]?.attributes?.revision ?? ""}:${String(states[id]?.attributes?.protocol_versions ?? "")}`)
+        .concat(Object.keys(hass?.services?.[RDN_DOMAIN] ?? {})).join("|");
+      if (signature === this._rdnSig) return;
+      this._rdnSig = signature;
+      this._rdnCheck();
+      const typing = this.shadowRoot.activeElement?.tagName === "INPUT";
+      if (!typing) this._render();
     }
 
     _listFromConfig() {
       const config = this._config;
       const rest = Array.isArray(config.locations) ? config.locations : [];
       return [
-        { name: config.location ?? "", today: config.today_entity ?? "", tomorrow: config.tomorrow_entity ?? "" },
+        { name: config.location ?? "", today: config.today_entity ?? "", tomorrow: config.tomorrow_entity ?? "", link: config.rdn_source_id ?? "" },
         ...rest.filter((item) => item && typeof item === "object").map((item) => ({
-          name: item.name ?? "", today: item.today_entity ?? "", tomorrow: item.tomorrow_entity ?? "",
+          name: item.name ?? "", today: item.today_entity ?? "", tomorrow: item.tomorrow_entity ?? "", link: item.rdn_source_id ?? "",
         })),
       ];
     }
@@ -2126,6 +2396,7 @@
 
     _blockTitle(item) {
       if (item.name?.trim()) return item.name.trim();
+      if (item.link) return rdnProfile(this._hass, item.link)?.attributes?.label || rdnCacheAll()[item.link]?.label || "Профіль РДН";
       if (!item.today) return "Нове місто";
       const hass = this._hass;
       if (this._source() === "dtek") {
@@ -2167,19 +2438,27 @@
       };
       if (this._mode === "manual") {
         const [first = {}, ...rest] = this._list;
-        put("today_entity", first.today);
-        put("tomorrow_entity", this._source() !== "alerts" ? "" : first.tomorrow);
+        delete config.rdn_sources;
+        put("rdn_source_id", first.link);
+        put("today_entity", first.link ? "" : first.today);
+        put("tomorrow_entity", first.link || this._source() !== "alerts" ? "" : first.tomorrow);
         put("location", first.name?.trim());
         config.auto_locations = false;
         const locations = rest.map((item) => {
           const out = {};
           if (item.name?.trim()) out.name = item.name.trim();
+          if (item.link) {
+            out.rdn_source_id = item.link;
+            return out;
+          }
           if (item.today) out.today_entity = item.today;
           if (item.tomorrow && this._source() === "alerts") out.tomorrow_entity = item.tomorrow;
           return out;
         });
         if (locations.length) config.locations = locations;
       } else {
+        delete config.rdn_source_id;
+        if (Array.isArray(config.rdn_sources) && !config.rdn_sources.length) delete config.rdn_sources;
         const names = Object.fromEntries(Object.entries(this._names)
           .map(([id, name]) => [id, String(name ?? "").trim()])
           .filter(([id, name]) => name && id !== config.today_entity));
@@ -2203,6 +2482,9 @@
         if (!el.value.trim()) delete this._config.location;
       } else if (kind === "alias") {
         this._names = { ...this._names, [el.dataset.id]: el.value };
+      } else if (kind === "rdn-label") {
+        if (this._rdn) this._rdn.label = el.value;
+        return;
       } else if (kind === "list") {
         const item = this._list[Number(el.dataset.i)];
         if (!item) return;
@@ -2226,6 +2508,8 @@
         }
         this._emit();
         this._render();
+      } else if (el.tagName === "SELECT" && el.dataset.kind?.startsWith("rdn-")) {
+        this._rdnSelect(el.dataset.kind, el.dataset.role ?? "", el.value);
       } else if (el.tagName === "SELECT" && el.dataset.kind === "power") {
         this._config = { ...this._config };
         if (el.value) this._config.power_entity = el.value;
@@ -2255,23 +2539,33 @@
         }
         this._config = config;
         this._names = {};
-        this._list = found.map((place) => ({ name: "", today: place.today, tomorrow: source === "alerts" ? place.tomorrow : "" }));
-        if (!this._list.length) this._list = [{ name: "", today: "", tomorrow: "" }];
+        const linked = (this._list ?? []).filter((item) => item.link);
+        this._list = found.map((place) => ({ name: "", today: place.today, tomorrow: source === "alerts" ? place.tomorrow : "", link: "" }))
+          .concat(linked);
+        if (!this._list.length) this._list = [{ name: "", today: "", tomorrow: "", link: "" }];
         this._emit();
         this._render();
+        return;
+      }
+      if (button.dataset.rdn) {
+        this._rdnAction(button.dataset.rdn, button.dataset.key ?? "", button.dataset.v ?? "");
         return;
       }
       const i = Number(button.dataset.i);
       if (mode && mode !== this._mode) {
         if (mode === "manual") {
-          this._list = this._autoPlaces().map((place, index) => ({
-            name: index === 0 ? (this._config.location ?? "") : (String(this._names[place.today] ?? "").trim() || place.autoName),
-            today: place.today, tomorrow: place.tomorrow,
-          }));
+          this._list = this._autoPlaces().map((place, index) => place.link
+            ? { name: "", today: "", tomorrow: "", link: place.link }
+            : {
+              name: index === 0 ? (this._config.location ?? "") : (String(this._names[place.today] ?? "").trim() || place.autoName),
+              today: place.today, tomorrow: place.tomorrow, link: "",
+            });
           if (!this._list.length) this._list = [{ name: "", today: "", tomorrow: "" }];
         } else {
           const [first = {}, ...rest] = this._list;
           this._config = { ...this._config };
+          const links = this._list.filter((item) => item.link).map((item) => item.link);
+          if (links.length) this._config.rdn_sources = links;
           if (first.today) this._config.today_entity = first.today;
           if (first.tomorrow) this._config.tomorrow_entity = first.tomorrow;
           if (first.name?.trim()) this._config.location = first.name.trim();
@@ -2283,7 +2577,7 @@
         this._render();
         return;
       }
-      if (act === "add") this._list.push({ name: "", today: "", tomorrow: "" });
+      if (act === "add") this._list.push({ name: "", today: "", tomorrow: "", link: "" });
       else if (act === "del" && this._list.length > 1) this._list.splice(i, 1);
       else if (act === "up" && i > 0) [this._list[i - 1], this._list[i]] = [this._list[i], this._list[i - 1]];
       else if (act === "down" && i < this._list.length - 1) [this._list[i + 1], this._list[i]] = [this._list[i], this._list[i + 1]];
@@ -2333,6 +2627,10 @@
         return `<div class="desc">${edIcon("info")}Служб ${SOURCES[this._source()]} не знайдено. Перевір, що інтеграцію встановлено й налаштовано, або вибери сенсори в режимі «Вручну».</div>`;
       }
       const rows = places.map((place, index) => {
+        if (place.link) {
+          return `<div class="arow">${bulb(placeStateNow(this._hass, place, clock))}<div class="col">` +
+            `<div class="s">${edIcon("link")}${escapeHtml(this._rdnLinkText(place.link))}</div><b>${escapeHtml(place.name || "Профіль РДН")}</b></div></div>`;
+        }
         const short = place.today.replace(/^[a-z_]+\./, "");
         const value = index === 0 ? (this._config.location ?? "") : (this._names[place.today] ?? "");
         const field = index === 0
@@ -2348,6 +2646,411 @@
         <div class="desc">${edIcon("info")}Знайдено ${count} ${word}. Якщо потрібне місто не знайшлося, перемкни на «Вручну».</div>`;
     }
 
+    // ---- «Зв'язок із РДН»: the only place that writes a shared profile, and only
+    // on an explicit «Зберегти джерело» / «Так, видалити» click.
+    _rdnLinkText(id) {
+      const profile = rdnProfile(this._hass, id);
+      if (profile) return `З профілю РДН «${profile.attributes.label ?? ""}» · ревізія ${profile.attributes.revision ?? "?"}`;
+      if (rdnRegistry(this._hass).loading) return "Профіль РДН завантажується…";
+      return rdnCacheAll()[id] ? "Профіль РДН не знайдено: показуються останні відомі сенсори" : "Профіль РДН не знайдено";
+    }
+
+    _anchorLabel(source, id) {
+      if (!id) return "";
+      const hass = this._hass;
+      const place = computePlaces({ source, today_entity: id, auto_locations: false }, hass)[0];
+      if (!place) return this._sensorName(id);
+      let queue = placeQueue(hass?.states?.[id]) || placeQueue(hass?.states?.[place.status]);
+      if (source === "dtek") queue = dtekQueue(hass, place);
+      if (source === "yasno") queue = yasnoQueue(String(hass?.states?.[id]?.attributes?.friendly_name ?? "").replace(/\s*electricity\s*$/i, ""));
+      return [place.autoName || place.device || this._sensorName(id), queue && `черга ${queue}`].filter(Boolean).join(" · ");
+    }
+
+    _rdnAutoRoles(source, anchor) {
+      if (!anchor) return {};
+      const place = computePlaces({ source, today_entity: anchor, auto_locations: false }, this._hass)[0];
+      return place ? rolesFromPlace(source, place) : {};
+    }
+
+    _rdnFormFromProfile(form, profile) {
+      const attrs = profile.attributes;
+      form.mode = "edit";
+      form.expected = Number(attrs.revision) || 0;
+      form.source = sourceOfAdapter(attrs.adapter) || form.source;
+      form.anchor = attrs.anchor_entity ?? "";
+      form.roles = { ...(attrs.entities ?? {}) };
+      form.label = String(attrs.label ?? "");
+    }
+
+    _rdnOpen(key, mode) {
+      const place = computePlaces(this._config, this._hass).find((item) => item.key === key);
+      if (!place) return;
+      clearTimeout(this._rdn?.timer);
+      if (mode === "edit" && place.profile) {
+        const form = { id: place.link, placeKey: key, manual: false, status: "idle", msg: "" };
+        this._rdnFormFromProfile(form, rdnProfile(this._hass, place.link));
+        const auto = this._rdnAutoRoles(form.source, form.anchor);
+        form.manual = JSON.stringify(auto) !== JSON.stringify(form.roles);
+        this._rdn = form;
+      } else {
+        const source = place.source || this._source();
+        const anchor = place.today || discoverPlaces(this._hass, source)[0]?.today || "";
+        this._rdn = { mode: "create", id: uuid4(), expected: 0, placeKey: key, source, anchor,
+          roles: this._rdnAutoRoles(source, anchor), label: "", manual: false, status: "idle", msg: "" };
+      }
+    }
+
+    _rdnSelect(kind, role, value) {
+      const form = this._rdn;
+      if (kind === "rdn-attach") {
+        if (value) this._rdnLink("", value);
+        this._render();
+        return;
+      }
+      if (!form) return;
+      if (kind === "rdn-anchor") {
+        form.anchor = value;
+        if (!form.manual) form.roles = this._rdnAutoRoles(form.source, value);
+        else form.roles = { ...this._rdnAutoRoles(form.source, value), ...form.roles };
+      } else if (kind === "rdn-role") {
+        form.roles = { ...form.roles };
+        if (value) form.roles[role] = value;
+        else delete form.roles[role];
+      }
+      this._render();
+    }
+
+    _rdnProblems(form) {
+      const hass = this._hass;
+      const exists = (id) => Boolean(id && (hass?.states?.[id] || hass?.entities?.[id]));
+      const problems = [];
+      if (!form.anchor) problems.push("Вибери місце й чергу.");
+      else if (!exists(form.anchor)) problems.push("Сутність місця не знайдено.");
+      for (const role of RDN_REQUIRED[form.source] ?? []) {
+        const id = role === "planned_calendar" && form.source === "dtek" || role === "electricity" ? form.anchor : form.roles[role];
+        if (!id) problems.push(`Не вказано: ${ROLE_INFO[role][0]}.`);
+        else if (!exists(id)) problems.push(`Не знайдено: ${ROLE_INFO[role][0]}.`);
+      }
+      const device = hass?.entities?.[form.anchor]?.device_id;
+      if (device) {
+        for (const [role, id] of Object.entries(form.roles)) {
+          const other = hass?.entities?.[id]?.device_id;
+          if (other && other !== device) problems.push(`«${ROLE_INFO[role]?.[0] ?? role}» належить іншому місцю.`);
+        }
+      }
+      if (form.source === "alerts" && form.roles.today && form.roles.tomorrow) {
+        const a = placeQueue(hass?.states?.[form.roles.today]);
+        const b = placeQueue(hass?.states?.[form.roles.tomorrow]);
+        if (a && b && a !== b) problems.push(`Черги не збігаються: сьогодні ${a}, завтра ${b}.`);
+      }
+      return problems;
+    }
+
+    _rdnEntities(form) {
+      const entities = {};
+      for (const role of Object.keys(RDN_ROLES[form.source] ?? {})) {
+        const id = role === "electricity" || (form.source === "dtek" && role === "planned_calendar") ? form.anchor : form.roles[role];
+        if (id) entities[role] = id;
+      }
+      return entities;
+    }
+
+    async _rdnCall(service, data) {
+      const result = await this._hass.callWS({ type: "call_service", domain: RDN_DOMAIN, service, service_data: data, return_response: true });
+      return result?.response ?? null;
+    }
+
+    _rdnErrorText(error) {
+      const key = `${error?.translation_key ?? ""} ${error?.code ?? ""} ${error?.message ?? ""}`;
+      if (/conflict/i.test(key)) return { kind: "conflict", text: "Профіль уже змінено з іншого пристрою або він уже існує. Натисни «Оновити з сервера», перевір поля й збережи ще раз." };
+      if (/forbidden|unauthori[sz]ed|admin/i.test(key)) return { kind: "forbidden", text: "Змінювати спільне джерело може лише адміністратор Home Assistant." };
+      if (/invalid/i.test(key)) return { kind: "invalid", text: `Сервер не прийняв дані${error?.message ? `: ${error.message}` : "."}` };
+      if (/not_found|unknown_command|service_not_found/i.test(key)) return { kind: "unsupported", text: "Встановлена інтеграція РДН не підтримує цю дію. Онови її." };
+      return { kind: "network", text: "" };
+    }
+
+    async _rdnSave() {
+      const form = this._rdn;
+      if (!form || form.status === "saving" || this._rdnProblems(form).length) return;
+      const label = form.label.trim() || this._anchorLabel(form.source, form.anchor) || "Джерело відключень";
+      const data = { source_id: form.id, expected_revision: form.expected, schema_version: 1, label, adapter: ADAPTERS[form.source],
+        timezone: "Europe/Kyiv", anchor_entity: form.anchor, entities: this._rdnEntities(form) };
+      form.status = "saving";
+      form.msg = "";
+      form.draft = data;
+      this._render();
+      try {
+        const response = await this._rdnCall("upsert_outage_source", data);
+        const revision = Number(response?.revision);
+        form.saved = Number.isFinite(revision) ? revision : form.expected + 1;
+        form.status = "waiting";
+        if (form.mode === "create") this._rdnLink(form.placeKey, form.id);
+        form.placeKey = `rdn:${form.id}`;
+        form.mode = "edit";
+        form.expected = form.saved;
+        clearTimeout(form.timer);
+        form.timer = setTimeout(() => {
+          if (this._rdn !== form || form.status !== "waiting") return;
+          form.status = "pending";
+          form.msg = `Сервер зберіг ревізію ${form.saved}, стан ще оновлюється.`;
+          this._render();
+        }, 10000);
+        this._rdnCheck();
+      } catch (error) {
+        const { kind, text } = this._rdnErrorText(error);
+        form.status = "error";
+        form.conflict = kind === "conflict";
+        if (kind === "network") {
+          // No answer: never create a second profile; look at what the server has for this id.
+          const profile = rdnProfile(this._hass, form.id);
+          if (profile) {
+            const created = form.mode === "create";
+            this._rdnFormFromProfile(form, profile);
+            if (created) this._rdnLink(form.placeKey, form.id);
+            form.placeKey = `rdn:${form.id}`;
+            form.msg = `Відповідь сервера не надійшла, але профіль існує (ревізія ${form.expected}). Поля показано з сервера; щоб змінити — збережи ще раз.`;
+          } else {
+            form.lostAnswer = true;
+            form.msg = "Немає відповіді від сервера. Спробуй ще раз: буде використано той самий ідентифікатор, другий профіль не з'явиться.";
+          }
+        } else {
+          form.msg = text;
+        }
+      }
+      this._render();
+    }
+
+    // After a save: done when the profile state has a revision ≥ the returned one;
+    // the fields are compared too, another device may have saved in between.
+    _rdnCheck() {
+      const form = this._rdn;
+      if (form?.lostAnswer && form.status === "error") {
+        // The answer was lost but the server did save: show what it has, never create again.
+        const profile = rdnProfile(this._hass, form.id);
+        if (!profile) return;
+        const created = form.mode === "create";
+        this._rdnFormFromProfile(form, profile);
+        if (created) this._rdnLink(form.placeKey, form.id);
+        form.placeKey = `rdn:${form.id}`;
+        form.lostAnswer = false;
+        form.status = "idle";
+        form.msg = `Відповідь сервера не надійшла, але профіль збережено (ревізія ${form.expected}). Поля показано з сервера.`;
+        return;
+      }
+      if (!form || !["waiting", "pending"].includes(form.status)) return;
+      const profile = rdnProfile(this._hass, form.id);
+      const revision = Number(profile?.attributes?.revision);
+      if (!profile || !(revision >= form.saved)) return;
+      clearTimeout(form.timer);
+      const attrs = profile.attributes;
+      const same = attrs.label === form.draft.label && attrs.adapter === form.draft.adapter && attrs.anchor_entity === form.draft.anchor_entity &&
+        JSON.stringify(Object.entries(attrs.entities ?? {}).sort()) === JSON.stringify(Object.entries(form.draft.entities).sort());
+      this._rdnFormFromProfile(form, profile);
+      form.status = "done";
+      form.msg = same ? `Збережено · ревізія ${revision}.`
+        : `Профіль має ревізію ${revision}, але його вже змінили з іншого пристрою. Показано поточні поля з сервера.`;
+    }
+
+    _rdnLink(key, id) {
+      const oldId = key.startsWith("rdn:") ? key.slice(4) : "";
+      if (this._mode === "manual") {
+        const index = key ? this._list.findIndex((item) => (item.link ? `rdn:${item.link}` : item.today) === key) : -1;
+        if (index >= 0) this._list[index] = { name: this._list[index].name ?? "", today: "", tomorrow: "", link: id };
+        else if (!this._list.some((item) => item.link === id)) this._list.push({ name: "", today: "", tomorrow: "", link: id });
+      } else {
+        const list = (Array.isArray(this._config.rdn_sources) ? this._config.rdn_sources : []).filter((item) => item !== oldId);
+        if (!list.includes(id)) list.push(id);
+        this._config = { ...this._config, rdn_sources: list };
+      }
+      this._emit();
+    }
+
+    _rdnUnlink(key) {
+      const id = key.slice(4);
+      const attrs = rdnProfile(this._hass, id)?.attributes ?? rdnCacheAll()[id] ?? null;
+      const source = sourceOfAdapter(attrs?.adapter);
+      if (this._mode === "manual") {
+        const index = this._list.findIndex((item) => item.link === id);
+        if (index < 0) return;
+        if (attrs?.anchor_entity && source === this._source()) {
+          this._list[index] = { name: this._list[index].name ?? "", today: attrs.anchor_entity,
+            tomorrow: source === "alerts" ? attrs.entities?.tomorrow ?? "" : "", link: "" };
+          this._rdnMsg = "Місце від'єднано й тепер має власні сенсори.";
+        } else {
+          this._list.splice(index, 1);
+          this._rdnMsg = "Місце прибрано з картки: його інтеграція відрізняється від джерела картки.";
+        }
+        if (!this._list.length) this._list = [{ name: "", today: "", tomorrow: "", link: "" }];
+      } else {
+        const list = (Array.isArray(this._config.rdn_sources) ? this._config.rdn_sources : []).filter((item) => item !== id);
+        this._config = { ...this._config, rdn_sources: list };
+        this._rdnMsg = "Місце від'єднано. Профіль у РДН лишився.";
+      }
+      this._emit();
+    }
+
+    async _rdnDelete(key) {
+      const id = key.slice(4);
+      const profile = rdnProfile(this._hass, id);
+      this._rdnConfirm = "";
+      if (!profile) {
+        this._rdnUnlink(key);
+        this._render();
+        return;
+      }
+      try {
+        await this._rdnCall("delete_outage_source", { source_id: id, expected_revision: Number(profile.attributes.revision) || 0 });
+        this._rdnUnlink(key);
+        this._rdnMsg = "Спільний профіль видалено. Інтеграції відключень і їхні сенсори лишилися.";
+      } catch (error) {
+        const { kind, text } = this._rdnErrorText(error);
+        this._rdnMsg = kind === "network" ? "Немає відповіді від сервера. Профіль не змінено, спробуй ще раз." : text;
+        this._rdnMsgBad = true;
+      }
+      this._render();
+    }
+
+    _rdnAction(action, key, value) {
+      const form = this._rdn;
+      this._rdnMsg = "";
+      this._rdnMsgBad = false;
+      if (action === "create" || action === "relink") this._rdnOpen(key, "create");
+      else if (action === "edit") this._rdnOpen(key, "edit");
+      else if (action === "unlink") this._rdnUnlink(key);
+      else if (action === "delete") this._rdnConfirm = key;
+      else if (action === "nodelete") this._rdnConfirm = "";
+      else if (action === "yesdelete") {
+        this._rdnDelete(key);
+        return;
+      } else if (action === "close") {
+        clearTimeout(form?.timer);
+        this._rdn = null;
+      } else if (action === "save") {
+        this._rdnSave();
+        return;
+      } else if (action === "manual" && form) {
+        form.manual = !form.manual;
+        if (!form.manual) form.roles = this._rdnAutoRoles(form.source, form.anchor);
+      } else if (action === "adapter" && form && value !== form.source) {
+        form.source = value;
+        form.anchor = discoverPlaces(this._hass, value)[0]?.today || "";
+        form.roles = this._rdnAutoRoles(value, form.anchor);
+        form.manual = false;
+      } else if (action === "reload" && form) {
+        const profile = rdnProfile(this._hass, form.id);
+        if (profile) {
+          const created = form.mode === "create";
+          this._rdnFormFromProfile(form, profile);
+          if (created) this._rdnLink(form.placeKey, form.id);
+          form.placeKey = `rdn:${form.id}`;
+          form.status = "idle";
+          form.msg = `Поля оновлено з сервера (ревізія ${form.expected}).`;
+        } else {
+          form.msg = "Профіль на сервері не знайдено.";
+        }
+      }
+      this._render();
+    }
+
+    _rdnFormMarkup(form, ok) {
+      const hass = this._hass;
+      const anchors = discoverPlaces(hass, form.source).map((group) => group.today);
+      if (form.anchor && !anchors.includes(form.anchor)) anchors.unshift(form.anchor);
+      const roleNames = Object.keys(RDN_ROLES[form.source] ?? {});
+      const required = RDN_REQUIRED[form.source] ?? [];
+      const roleRow = (role) => {
+        const id = role === "electricity" || (form.source === "dtek" && role === "planned_calendar") ? form.anchor : form.roles[role];
+        const st = id ? hass?.states?.[id] : null;
+        const known = Boolean(id && (st || hass?.entities?.[id]));
+        const status = !id ? (required.includes(role) ? ["bad", "не вказано"] : ["wait", "немає"])
+          : !known ? ["bad", "не знайдено"] : !st || ["unavailable", "unknown"].includes(st.state) ? ["wait", "недоступна зараз"] : ["ok", "знайдено"];
+        const fixed = role === "electricity" || (form.source === "dtek" && role === "planned_calendar");
+        if (form.manual && !fixed) {
+          const domain = ROLE_INFO[role][1];
+          const device = hass?.entities?.[form.anchor]?.device_id;
+          const options = Object.keys(hass?.states ?? {}).filter((entity) => entity.startsWith(`${domain}.`))
+            .sort((a, b) => Number(hass?.entities?.[b]?.device_id === device) - Number(hass?.entities?.[a]?.device_id === device) || a.localeCompare(b));
+          return `<label class="f"><span class="lab">${escapeHtml(ROLE_INFO[role][0])}${required.includes(role) ? " *" : ""}</span>` +
+            `<span class="val${id ? "" : " empty"}"><b>${escapeHtml(id ? this._sensorName(id) : "Не вибрано")}</b>${id ? `<small>${escapeHtml(id)}</small>` : ""}</span>${edIcon("chevron", "chev")}` +
+            `<select data-kind="rdn-role" data-role="${role}" aria-label="${escapeHtml(ROLE_INFO[role][0])}"><option value="">— не вибрано —</option>` +
+            options.map((entity) => `<option value="${escapeHtml(entity)}"${entity === id ? " selected" : ""}>${escapeHtml(this._sensorName(entity))}</option>`).join("") +
+            `</select></label>`;
+        }
+        return `<div class="role"><span class="rl">${escapeHtml(ROLE_INFO[role][0])}${required.includes(role) ? " *" : ""}</span>` +
+          `<span class="rv">${escapeHtml(id || "—")}</span><span class="rs ${status[0]}">${status[1]}</span></div>`;
+      };
+      const problems = this._rdnProblems(form);
+      const busy = form.status === "saving" || form.status === "waiting";
+      return `<div class="rform">
+        ${this._textField("Назва спільного джерела", form.label, 'data-kind="rdn-label"', this._anchorLabel(form.source, form.anchor) || "Наприклад, Квартира · черга 4.1")}
+        <div class="seg" role="group" aria-label="Інтеграція">
+          ${Object.entries(SOURCE_BUTTONS).map(([key, label]) => `<button type="button" data-rdn="adapter" data-v="${key}" class="${form.source === key ? "on" : ""}" aria-pressed="${form.source === key}">${label}</button>`).join("")}
+        </div>
+        <label class="f"><span class="lab">Місце й черга</span>${edIcon("pin", form.anchor ? "ok" : "")}
+          <span class="val${form.anchor ? "" : " empty"}"><b>${escapeHtml(form.anchor ? this._anchorLabel(form.source, form.anchor) : anchors.length ? "Вибери місце" : "Місць не знайдено")}</b>${form.anchor ? `<small>${escapeHtml(form.anchor)}</small>` : ""}</span>${edIcon("chevron", "chev")}
+          <select data-kind="rdn-anchor" aria-label="Місце й черга"><option value=""${form.anchor ? "" : " selected"}>— не вибрано —</option>
+            ${anchors.map((id) => `<option value="${escapeHtml(id)}"${id === form.anchor ? " selected" : ""}>${escapeHtml(this._anchorLabel(form.source, id))}</option>`).join("")}
+          </select></label>
+        <div class="roles">${roleNames.map(roleRow).join("")}</div>
+        <div class="rbtns"><button type="button" class="rb" data-rdn="manual">${form.manual ? "Ролі — автоматично" : "Змінити окремі ролі"}</button></div>
+        ${problems.length ? `<div class="rmsg bad">${problems.map(escapeHtml).join("<br>")}</div>` : ""}
+        <div class="desc">${edIcon("info")}«Зберегти джерело» змінює його одразу для всіх пов'язаних карток і РДН на всіх пристроях. Кнопка «Скасувати» редактора цю зміну не відкотить. Незбережені поля нічого не змінюють.</div>
+        <div class="rbtns">
+          <button type="button" class="rb main" data-rdn="save"${!ok || problems.length || busy ? " disabled" : ""}>${form.status === "saving" ? "Зберігаю…" : form.status === "waiting" ? "Чекаю підтвердження…" : "Зберегти джерело"}</button>
+          ${form.conflict ? '<button type="button" class="rb" data-rdn="reload">Оновити з сервера</button>' : ""}
+          <button type="button" class="rb" data-rdn="close">Закрити</button>
+        </div>
+        ${form.msg ? `<div class="rmsg${form.status === "error" ? " bad" : ""}">${escapeHtml(form.msg)}</div>` : ""}
+      </div>`;
+    }
+
+    _rdnMarkup() {
+      const hass = this._hass;
+      const registry = rdnRegistry(hass);
+      const ok = registry.ok;
+      const intro = ok
+        ? "Необов'язково. Пов'язане місце бере сенсори зі спільного профілю, а картка РДН показує ці відключення на цінах. Зміни профілю діють одразу на всіх пристроях."
+        : registry.installed
+          ? "Встановлена версія «РДН · ТЕХНіКА» ще не підтримує спільні джерела відключень. Онови інтеграцію, щоб показувати відключення на графіку РДН. Картка працює як завжди."
+          : "Необов'язково. Щоб показувати відключення на графіку цін РДН, встанови інтеграцію «РДН · ТЕХНіКА». Без неї картка працює як завжди.";
+      const places = computePlaces(this._config, hass);
+      const form = this._rdn;
+      const rows = places.map((place) => {
+        const title = place.link ? (place.name || "Профіль РДН") : this._anchorLabel(place.source, place.today) || place.name || place.today;
+        const state = !place.link ? ["", "не пов'язано"]
+          : place.profile ? ["ok", `пов'язано · ревізія ${place.revision ?? "?"}`]
+          : place.loading ? ["", "профіль завантажується…"] : ["bad", "профіль не знайдено"];
+        const key = escapeHtml(place.key);
+        let buttons = "";
+        if (!place.link) buttons = `<button type="button" class="rb" data-rdn="create" data-key="${key}"${ok ? "" : " disabled"}>Використовувати в РДН</button>`;
+        else if (place.profile) {
+          buttons = `<button type="button" class="rb" data-rdn="edit" data-key="${key}"${ok ? "" : " disabled"}>Змінити джерело</button>` +
+            `<button type="button" class="rb" data-rdn="unlink" data-key="${key}">Від'єднати</button>` +
+            `<button type="button" class="rb warn" data-rdn="delete" data-key="${key}"${ok ? "" : " disabled"}>Видалити спільний профіль</button>`;
+        } else if (!place.loading) {
+          buttons = `<button type="button" class="rb" data-rdn="unlink" data-key="${key}">Від'єднати</button>` +
+            `<button type="button" class="rb" data-rdn="relink" data-key="${key}"${ok ? "" : " disabled"}>Пов'язати заново</button>`;
+        }
+        const confirm = this._rdnConfirm === place.key
+          ? `<div class="rmsg bad">Видалити спільний профіль «${escapeHtml(title)}»? РДН та інші картки втратять це джерело.
+            <div class="rbtns"><button type="button" class="rb warn" data-rdn="yesdelete" data-key="${key}">Так, видалити</button><button type="button" class="rb" data-rdn="nodelete">Ні</button></div></div>` : "";
+        const open = form && form.placeKey === place.key ? this._rdnFormMarkup(form, ok) : "";
+        return `<div class="rrow"><div class="rhead">${bulb(placeStateNow(hass, place, kyivTime()))}<div class="col"><b>${escapeHtml(title)}</b>` +
+          `<small class="${state[0]}">${escapeHtml(state[1])}</small></div></div><div class="rbtns">${buttons}</div>${confirm}${open}</div>`;
+      }).join("");
+      const orphanForm = form && !places.some((place) => place.key === form.placeKey) ? this._rdnFormMarkup(form, ok) : "";
+      const linked = new Set(places.map((place) => place.link).filter(Boolean));
+      const free = ok ? rdnProfiles(hass).filter((st) => !linked.has(st.attributes.source_id)) : [];
+      const attach = free.length ? `<label class="f"><span class="lab">Додати наявне спільне джерело</span>${edIcon("link")}<span class="val empty"><b>Вибери профіль</b></span>${edIcon("chevron", "chev")}
+        <select data-kind="rdn-attach" aria-label="Додати наявне спільне джерело"><option value="" selected>— вибери —</option>
+        ${free.map((st) => `<option value="${escapeHtml(st.attributes.source_id)}">${escapeHtml(st.attributes.label ?? st.attributes.source_id)}</option>`).join("")}</select></label>` : "";
+      return `<div class="sec"><h4>${edIcon("link")}Зв'язок із РДН</h4>
+        <div class="desc">${intro}</div>
+        ${this._rdnMsg ? `<div class="rmsg${this._rdnMsgBad ? " bad" : ""}">${escapeHtml(this._rdnMsg)}</div>` : ""}
+        <div class="pl" style="padding-top:4px;padding-bottom:4px">${rows}</div>${orphanForm}${attach}
+      </div>`;
+    }
+
     _manualMarkup() {
       const last = this._list.length - 1;
       const blocks = this._list.map((item, i) => `<div class="pl">
@@ -2355,8 +3058,8 @@
           <button type="button" class="ic" data-act="up" data-i="${i}" aria-label="Вище"${i === 0 ? " disabled" : ""}>${edIcon("up")}</button>
           <button type="button" class="ic" data-act="down" data-i="${i}" aria-label="Нижче"${i === last ? " disabled" : ""}>${edIcon("down")}</button>
           <button type="button" class="ic del" data-act="del" data-i="${i}" aria-label="Видалити"${last === 0 ? " disabled" : ""}>${edIcon("trash")}</button></div>
-        ${this._textField("Назва міста", item.name, `data-kind="list" data-i="${i}"`, "Наприклад, Миколаїв")}
-        ${this._source() !== "alerts"
+        ${this._textField("Назва міста", item.name, `data-kind="list" data-i="${i}"`, item.link ? this._blockTitle({ link: item.link }) : "Наприклад, Миколаїв")}
+        ${item.link ? `<div class="desc">${edIcon("link")}${escapeHtml(this._rdnLinkText(item.link))}</div>` : this._source() !== "alerts"
           ? this._sensorField(ANCHOR_LABEL[this._source()], item.today, i, "today")
           : `${this._sensorField("Сенсор графіка на сьогодні", item.today, i, "today")}
         ${this._sensorField("Сенсор графіка на завтра", item.tomorrow, i, "tomorrow")}`}
@@ -2393,6 +3096,7 @@
             ${this._powerField()}
             <div class="desc">Необов'язково. Датчик, який знає, чи є світло зараз (наприклад, мережа з інвертора). Лампочка першого міста показуватиме факт, а при розбіжності з графіком біля «Сьогодні» з'явиться «фактично: …».</div>
           </div>
+          ${this._rdnMarkup()}
         </div>`;
     }
   }
