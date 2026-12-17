@@ -5,7 +5,7 @@
   // Name used up to Alpha 0.5.1; still registered so existing dashboards keep working.
   const LEGACY_TAG = "svitla-ryska-card";
   const EDITOR_TAG = "grafik-tehnik-editor";
-  const VERSION = "Alpha 0.9.1";
+  const VERSION = "Alpha 0.9.2";
   const SLOTS_PER_DAY = 48;
   const MINUTES_PER_SLOT = 30;
   const MINUTES_PER_DAY = SLOTS_PER_DAY * MINUTES_PER_SLOT;
@@ -22,7 +22,7 @@
     show_tomorrow: true,
     auto_locations: true,
   };
-  const VIEW_DEFAULTS = { shape: "band", palette: "olive", theme: "auto", planned_shade: "dark", support: "show", tomorrow: "auto", place: "", frame: "on", compact: "off" };
+  const VIEW_DEFAULTS = { shape: "band", palette: "olive", theme: "auto", planned_shade: "dark", support: "show", tomorrow: "auto", place: "", frame: "on", compact: "off", saved_at: 0 };
   const VIEW_OPTIONS = {
     shape: ["band", "pills", "cubes"],
     palette: ["olive", "graphite"],
@@ -386,6 +386,7 @@
         if (options.includes(raw[key])) view[key] = raw[key];
       }
       if (typeof raw.place === "string") view.place = raw.place;
+      if (Number.isFinite(raw.saved_at)) view.saved_at = raw.saved_at;
     }
     return view;
   }
@@ -1421,11 +1422,16 @@
     async _loadUserView() {
       try {
         const result = await this._hass.callWS({ type: "frontend/get_user_data", key: USER_DATA_KEY });
-        if (result?.value) {
-          this._view = { ...cleanView(result.value), compact: readCompact() ?? this._view.compact };
+        const server = result?.value ? cleanView(result.value) : null;
+        const localTime = this._view.saved_at || 0;
+        if (server && (server.saved_at || 0) >= localTime) {
+          this._view = { ...server, compact: readCompact() ?? this._view.compact };
           this._cacheView();
           if (readFrame() === null && result.value.frame) writeFrame(this._view.frame);
           this._update(true);
+        } else if (localTime > (server?.saved_at || 0)) {
+          // This device holds a newer choice than the server (an earlier save did not go through): keep it and send it again.
+          this._pushView();
         }
       } catch (error) {
         // Older Home Assistant or no permission: the local copy is used.
@@ -1441,10 +1447,15 @@
     }
 
     _saveView() {
+      this._view = { ...this._view, saved_at: Date.now() };
       this._cacheView();
+      this._pushView();
+    }
+
+    _pushView() {
       const { compact, ...shared } = this._view;
       this._hass?.callWS({ type: "frontend/set_user_data", key: USER_DATA_KEY, value: shared })
-        .catch(() => {});
+        .catch((error) => console.warn("[grafik-tehnik] Не вдалося зберегти вибір у Home Assistant:", error));
     }
 
     _tick() {
@@ -1501,7 +1512,9 @@
       if (!hasPlaces(config)) return { today: "", tomorrow: "", name: config.location };
       const places = this._places();
       return places.find((place) => place.key === this._view.place) ??
-        places.find((place) => !place.link && place.today === this._view.place) ?? places[0] ??
+        places.find((place) => !place.link && place.today === this._view.place) ??
+        // A choice saved before the place was linked to РДН is the sensor id: the linked place keeps it as its anchor.
+        places.find((place) => place.link && place.today && place.today === this._view.place) ?? places[0] ??
         { today: config.today_entity, tomorrow: config.tomorrow_entity, name: config.location, source: sourceOf(config) };
     }
 
